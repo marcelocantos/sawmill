@@ -351,7 +351,7 @@ pattern matching.
 
 | Method | Description |
 |---|---|
-| `ctx.addFile(path, content)` | Create a new file |
+| `ctx.addFile(path, content)` | Create a new file. `path` is relative to the project root; a path that resolves outside the root (`../…`, an absolute path elsewhere, or a symlinked directory pointing out of the tree) fails the whole codegen run |
 | `ctx.editFile(path, startByte, endByte, replacement)` | Raw byte-range edit |
 | `ctx.addImport(filePath, importPath)` | Insert a language-appropriate import at file top |
 | `ctx.genField(langId, name, type)` | Generate a field declaration string |

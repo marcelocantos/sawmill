@@ -26,12 +26,20 @@ import (
 
 // editCollector accumulates edits across multiple files.
 type editCollector struct {
+	// root is the bound project root. Generated file paths resolve against it
+	// rather than against the process CWD.
+	root     string
 	edits    map[string][]rewrite.Edit
 	newFiles map[string]string
+	// err holds the first rejection raised inside a host callback. A QuickJS
+	// callback cannot return an error to the running program, so the run
+	// records it and fails once the program has finished.
+	err error
 }
 
-func newEditCollector() *editCollector {
+func newEditCollector(root string) *editCollector {
 	return &editCollector{
+		root:     root,
 		edits:    make(map[string][]rewrite.Edit),
 		newFiles: make(map[string]string),
 	}
@@ -41,8 +49,18 @@ func (c *editCollector) addEdit(file string, edit rewrite.Edit) {
 	c.edits[file] = append(c.edits[file], edit)
 }
 
+// addNewFile records a generated file under the project root. The stored path
+// is what ApplyWithBackup later hands to os.Rename, so a bare relative path
+// here would write into the process CWD, and a traversing one anywhere at all.
 func (c *editCollector) addNewFile(path, content string) {
-	c.newFiles[path] = content
+	abs, err := forest.ConfinePath(c.root, path)
+	if err != nil {
+		if c.err == nil {
+			c.err = fmt.Errorf("addFile: %w", err)
+		}
+		return
+	}
+	c.newFiles[abs] = content
 }
 
 // codegenHelpers defines the node constructor for the codegen context.
@@ -209,14 +227,16 @@ const ctxSetupTemplate = `
 `
 
 // RunCodegen executes a codegen program against the forest (without LSP).
-func RunCodegen(f *forest.Forest, program string) ([]forest.FileChange, error) {
+// root is the bound project root; every file the program generates is
+// confined to it.
+func RunCodegen(f *forest.Forest, program, root string) ([]forest.FileChange, error) {
 	vm, err := quickjs.NewVM()
 	if err != nil {
 		return nil, fmt.Errorf("creating QuickJS VM: %w", err)
 	}
 	defer vm.Close()
 
-	collector := newEditCollector()
+	collector := newEditCollector(root)
 
 	// Register __editFile callback.
 	vm.RegisterFunc("__editFile", func(file string, start, end int, replacement string) {
@@ -277,6 +297,9 @@ func RunCodegen(f *forest.Forest, program string) ([]forest.FileChange, error) {
 	wrapped := fmt.Sprintf("(function(ctx) { %s })(ctx)", program)
 	if _, err := vm.Eval(wrapped, quickjs.EvalGlobal); err != nil {
 		return nil, fmt.Errorf("executing codegen program: %w", err)
+	}
+	if collector.err != nil {
+		return nil, collector.err
 	}
 
 	// Collect results.
@@ -344,7 +367,7 @@ func RunCodegenWithLSP(f *forest.Forest, program string, lspPool *lspclient.Pool
 	}
 	defer vm.Close()
 
-	collector := newEditCollector()
+	collector := newEditCollector(root)
 
 	// Register standard callbacks.
 	vm.RegisterFunc("__editFile", func(file string, start, end int, replacement string) {
@@ -465,6 +488,9 @@ func RunCodegenWithLSP(f *forest.Forest, program string, lspPool *lspclient.Pool
 	wrapped := fmt.Sprintf("(function(ctx) { %s })(ctx)", program)
 	if _, err := vm.Eval(wrapped, quickjs.EvalGlobal); err != nil {
 		return nil, fmt.Errorf("executing codegen program: %w", err)
+	}
+	if collector.err != nil {
+		return nil, collector.err
 	}
 
 	var changes []forest.FileChange

@@ -1217,7 +1217,7 @@ func (h *Handler) handleCodegen(args map[string]any) (string, bool, error) {
 	if m.LSP != nil {
 		changes, err = codegen.RunCodegenWithLSP(m.ForestSnapshot(), program, m.LSP, m.Root)
 	} else {
-		changes, err = codegen.RunCodegen(m.ForestSnapshot(), program)
+		changes, err = codegen.RunCodegen(m.ForestSnapshot(), program, m.Root)
 	}
 	if err != nil {
 		return fmt.Sprintf("codegen: %v", err), true, nil
@@ -2132,15 +2132,13 @@ func (h *Handler) handleRenameFile(args map[string]any) (string, bool, error) {
 
 	root := m.Root
 	absFrom := filepath.Join(root, from)
-	absTo := filepath.Join(root, to)
 
-	// Confine the destination to the project root. filepath.Join cleans a
-	// leading "/" away (so an absolute `to` lands inside root), but a `to`
-	// containing ".." can still escape — and the rename runs outside the
+	// Confine the destination to the project root: the rename runs outside the
 	// backup machinery, so an escaped destination overwrites an arbitrary file
-	// with no way to undo it. Reject anything that resolves outside root.
-	rel, relErr := filepath.Rel(root, absTo)
-	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+	// with no way to undo it. forest.ConfinePath is the one confinement rule
+	// shared with codegen's addFile and with apply itself.
+	absTo, confineErr := forest.ConfinePath(root, to)
+	if confineErr != nil {
 		return fmt.Sprintf("destination %q escapes the project root", to), true, nil
 	}
 	// Refuse to clobber an existing file: the rename is a bare os.Rename that
