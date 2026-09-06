@@ -8,6 +8,8 @@
 package tscompat
 
 import (
+	"sync"
+
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
 )
@@ -62,8 +64,25 @@ func (t *Tree) HasError() bool {
 // Inner returns the underlying gotreesitter Tree.
 func (t *Tree) Inner() *gts.Tree { return t.inner }
 
-// Close is a no-op (gotreesitter trees are GC-managed).
+// Close is a no-op: a tree that may still be reachable through the tree
+// cache or a Forest stays GC-managed. Owners of a tree that nothing else can
+// see should call Release instead.
 func (t *Tree) Close() {}
+
+// Release hands the tree's node arena back to gotreesitter's pool so the
+// next parse reuses it instead of allocating a fresh one — several megabytes
+// per tree, whatever the file size. Neither the tree nor any Node obtained
+// from it may be used afterwards: the arena, and the *gts.Tree itself, are
+// recycled into other parses, so a stale reference would read another
+// file's syntax. Only call it on a tree with exactly one owner (a transient
+// parse for indexing, not a cached one).
+func (t *Tree) Release() {
+	if t == nil || t.inner == nil {
+		return
+	}
+	t.inner.Release()
+	t.inner = nil
+}
 
 // Walk returns a TreeCursor positioned at the root of the tree.
 func (t *Tree) Walk() *TreeCursor {
@@ -353,15 +372,52 @@ func (p *Parser) SetCancellationFlag(flag *uint32) {
 	p.cancelFlag = flag
 }
 
+// parserPools holds one pool of idle gotreesitter parsers per language.
+// gts.NewParser builds per-parser action lookup tables — about 1.5 MB and a
+// few hundred microseconds for the Go grammar — which the profile of a
+// whole-repository parse showed as a tenth of all allocation. A parser
+// carries no per-document state between calls, so idle ones are reused.
+var parserPools sync.Map // map[*gts.Language]*sync.Pool
+
+// acquireParser returns an idle parser for lang, creating one if the pool
+// is empty.
+func acquireParser(lang *gts.Language) *gts.Parser {
+	pool, ok := parserPools.Load(lang)
+	if !ok {
+		pool, _ = parserPools.LoadOrStore(lang, &sync.Pool{
+			New: func() any { return gts.NewParser(lang) },
+		})
+	}
+	return pool.(*sync.Pool).Get().(*gts.Parser)
+}
+
+// releaseParser returns a parser to its language's pool with the per-call
+// settings cleared, so a later user does not inherit a bound or a
+// cancellation flag pointing into a finished caller's stack.
+func releaseParser(lang *gts.Language, parser *gts.Parser) {
+	parser.SetTimeoutMicros(0)
+	parser.SetCancellationFlag(nil)
+	if pool, ok := parserPools.Load(lang); ok {
+		pool.(*sync.Pool).Put(parser)
+	}
+}
+
 // Parse parses source and returns a Tree. The old-tree argument is ignored;
 // gotreesitter incremental parsing is not used in sawmill's hot path.
+//
+// The parser is taken from a per-language pool. One whose parse was cut
+// short by the timeout or the cancellation flag is not returned to it: the
+// library resets its state on the next Parse, but recycling a parser that
+// stopped mid-recovery is the one path its own tests do not cover, and a
+// fresh parser costs less than the debugging.
 func (p *Parser) Parse(source []byte, _ *Tree) *Tree {
-	parser := gts.NewParser(p.lang)
+	parser := acquireParser(p.lang)
 	parser.SetTimeoutMicros(p.timeoutMicros)
-	if p.cancelFlag != nil {
-		parser.SetCancellationFlag(p.cancelFlag)
-	}
+	parser.SetCancellationFlag(p.cancelFlag)
 	tree, _ := parser.Parse(source)
+	if tree == nil || tree.ParseStopReason() == gts.ParseStopAccepted {
+		releaseParser(p.lang, parser)
+	}
 	return wrapTree(tree, p.lang)
 }
 

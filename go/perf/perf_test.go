@@ -114,7 +114,7 @@ func BenchmarkParse(b *testing.B) {
 			if err != nil {
 				b.Fatalf("parsing %s: %v", f.path, err)
 			}
-			tree.Close()
+			tree.Release()
 		}
 	}
 	// ReportMetric after the loop: ResetTimer discards metrics reported

@@ -625,7 +625,7 @@ func ValidateChanges(changes []forest.FileChange) []string {
 			errors = append(errors, fmt.Sprintf("%s: failed to parse after transformation", change.Path))
 			continue
 		}
-		defer tree.Close()
+		defer tree.Release()
 
 		if tree.RootNode().HasError() {
 			errors = append(errors, fmt.Sprintf("%s: parse error after transformation", change.Path))

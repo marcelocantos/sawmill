@@ -98,7 +98,7 @@ func (ix *Indexer) EnsureCommitIndexed(sha string) error {
 		}
 
 		indexErr := ix.store.IndexBlob(entry.BlobSHA, ext, tree)
-		tree.Close()
+		tree.Release()
 		if indexErr != nil {
 			return indexErr
 		}

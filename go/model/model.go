@@ -656,7 +656,7 @@ func (m *CodebaseModel) parseAndIndexFile(path string) {
 	if err != nil || tree == nil {
 		return
 	}
-	defer tree.Close()
+	defer tree.Release()
 
 	mode := index.FullMode
 	var stored []byte = source
@@ -760,7 +760,7 @@ func incrementalParse(root string, s *store.Store, classifier *scope.Classifier)
 
 		symbols := index.ExtractSymbolsFromPartsMode(source, tree, adapter, path, mode)
 		edges := index.ExtractEdgesFromParts(source, tree, adapter, mode)
-		tree.Close()
+		tree.Release()
 
 		records := symbolsToRecords(symbols, path, source)
 		_ = s.UpsertFile(path, ext, mtime, contentHash, stored, fileScope.String())

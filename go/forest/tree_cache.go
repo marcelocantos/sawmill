@@ -199,7 +199,7 @@ func ParseSourceWithTimeout(
 	// keeps a watchdog that fires just as a good parse lands from discarding
 	// it — and quarantining it.
 	if (timeout > 0 && elapsed >= timeout) || tree.ParseStopReason() == tree_sitter.ParseStopTimeout {
-		tree.Close()
+		tree.Release()
 		quarantine.add(source)
 		return nil, ErrParseTimeout
 	}
