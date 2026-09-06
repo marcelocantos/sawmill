@@ -37,9 +37,17 @@ type Repo struct {
 
 // Open opens the git repository at path. The path must contain a .git
 // directory (or be inside a working tree — go-git discovers upward).
+//
+// EnableDotGitCommonDir is what makes a linked worktree work. There, .git
+// is a file pointing at .git/worktrees/<name>, whose commondir names the
+// real repository; without this option go-git reads that per-worktree
+// directory as the whole repository and finds no objects and no refs. A
+// benchmark or a test run from a worktree is otherwise indistinguishable
+// from an empty repository. The option is inert in an ordinary checkout.
 func Open(path string) (*Repo, error) {
 	r, err := git.PlainOpenWithOptions(path, &git.PlainOpenOptions{
-		DetectDotGit: true,
+		DetectDotGit:          true,
+		EnableDotGitCommonDir: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("opening git repo at %s: %w", path, err)
