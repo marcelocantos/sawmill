@@ -1,0 +1,54 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/marcelocantos/sawmill/perf
+cpu: Apple M4 Max
+BenchmarkParse-16             	       2	 654551583 ns/op	   2.32 MB/s	       239.0 files	474219308 B/op	  192497 allocs/op
+BenchmarkParse-16             	       2	 661955854 ns/op	   2.29 MB/s	       239.0 files	474189808 B/op	  192475 allocs/op
+BenchmarkParse-16             	       2	 649294896 ns/op	   2.34 MB/s	       239.0 files	474192312 B/op	  192479 allocs/op
+BenchmarkParse-16             	       2	 649190146 ns/op	   2.34 MB/s	       239.0 files	479018796 B/op	  193830 allocs/op
+BenchmarkParse-16             	       2	 643573375 ns/op	   2.36 MB/s	       239.0 files	474194396 B/op	  192479 allocs/op
+BenchmarkParse-16             	       2	 646091917 ns/op	   2.35 MB/s	       239.0 files	471860024 B/op	  181611 allocs/op
+BenchmarkGitIndexHead-16      	       1	4703799334 ns/op	       271.0 files	781065440 B/op	 6825535 allocs/op
+BenchmarkGitIndexHead-16      	       1	4549506958 ns/op	       271.0 files	779228416 B/op	 6825234 allocs/op
+BenchmarkGitIndexHead-16      	       1	4794193500 ns/op	       271.0 files	775453088 B/op	 6822472 allocs/op
+BenchmarkGitIndexHead-16      	       1	4739119708 ns/op	       271.0 files	750857848 B/op	 6814627 allocs/op
+BenchmarkGitIndexHead-16      	       1	6065536167 ns/op	       271.0 files	771060128 B/op	 6822363 allocs/op
+BenchmarkGitIndexHead-16      	       1	5847078125 ns/op	       271.0 files	827713880 B/op	 6838358 allocs/op
+BenchmarkFindReferences-16    	     194	   7186533 ns/op	       155.0 hits	  261435 B/op	    6381 allocs/op
+BenchmarkFindReferences-16    	     198	   6197949 ns/op	       155.0 hits	  261445 B/op	    6381 allocs/op
+BenchmarkFindReferences-16    	     198	   6148878 ns/op	       155.0 hits	  261443 B/op	    6381 allocs/op
+BenchmarkFindReferences-16    	     196	   6620689 ns/op	       155.0 hits	  261435 B/op	    6381 allocs/op
+BenchmarkFindReferences-16    	     189	   5984311 ns/op	       155.0 hits	  261450 B/op	    6381 allocs/op
+BenchmarkFindReferences-16    	     193	   6092680 ns/op	       155.0 hits	  261435 B/op	    6381 allocs/op
+BenchmarkRename-16            	       2	 812856146 ns/op	        15.00 files	2219225752 B/op	 1277940 allocs/op
+BenchmarkRename-16            	       2	 820089875 ns/op	        15.00 files	2206489812 B/op	 1275188 allocs/op
+BenchmarkRename-16            	       2	 836976188 ns/op	        15.00 files	2210682104 B/op	 1276490 allocs/op
+BenchmarkRename-16            	       1	1314690500 ns/op	        15.00 files	2210669160 B/op	 1275277 allocs/op
+BenchmarkRename-16            	       2	 863364438 ns/op	        15.00 files	2201519000 B/op	 1253427 allocs/op
+BenchmarkRename-16            	       1	1240592833 ns/op	        15.00 files	2221742912 B/op	 1277965 allocs/op
+PASS
+ok  	github.com/marcelocantos/sawmill/perf	281.430s
+goos: darwin
+goarch: arm64
+pkg: github.com/marcelocantos/sawmill/model
+cpu: Apple M4 Max
+BenchmarkIndexBuildCold-16         	       1	1308865292 ns/op	       239.0 files	892238208 B/op	 1854004 allocs/op
+BenchmarkIndexBuildCold-16         	       1	1498766292 ns/op	       239.0 files	716327712 B/op	 1732759 allocs/op
+BenchmarkIndexBuildCold-16         	       1	1166158041 ns/op	       239.0 files	705196184 B/op	 1729997 allocs/op
+BenchmarkIndexBuildCold-16         	       1	1183199999 ns/op	       239.0 files	685042536 B/op	 1727246 allocs/op
+BenchmarkIndexBuildCold-16         	       1	1219372708 ns/op	       239.0 files	645985880 B/op	 1719129 allocs/op
+BenchmarkIndexBuildCold-16         	       1	1496067791 ns/op	       239.0 files	683688008 B/op	 1724777 allocs/op
+BenchmarkIndexBuildWarm-16         	     148	   7968382 ns/op	 2164518 B/op	    9274 allocs/op
+BenchmarkIndexBuildWarm-16         	     142	   8111792 ns/op	 2164518 B/op	    9274 allocs/op
+BenchmarkIndexBuildWarm-16         	     145	   7872626 ns/op	 2164518 B/op	    9274 allocs/op
+BenchmarkIndexBuildWarm-16         	     157	   7338591 ns/op	 2164517 B/op	    9274 allocs/op
+BenchmarkIndexBuildWarm-16         	     163	   7411382 ns/op	 2164517 B/op	    9274 allocs/op
+BenchmarkIndexBuildWarm-16         	     171	   7063453 ns/op	 2164517 B/op	    9274 allocs/op
+BenchmarkRecomputeImportance-16    	      16	  90150115 ns/op	 2252946 B/op	   81436 allocs/op
+BenchmarkRecomputeImportance-16    	      16	  64706365 ns/op	 2252948 B/op	   81436 allocs/op
+BenchmarkRecomputeImportance-16    	      16	  85188609 ns/op	 2252948 B/op	   81436 allocs/op
+BenchmarkRecomputeImportance-16    	      18	  62577549 ns/op	 2252942 B/op	   81436 allocs/op
+BenchmarkRecomputeImportance-16    	      16	  89022513 ns/op	 2252945 B/op	   81436 allocs/op
+BenchmarkRecomputeImportance-16    	      16	  69761576 ns/op	 2252949 B/op	   81436 allocs/op
+PASS
+ok  	github.com/marcelocantos/sawmill/model	77.070s

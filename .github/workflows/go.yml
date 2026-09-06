@@ -22,3 +22,22 @@ jobs:
           cache-dependency-path: go/go.sum
       - run: go build ./...
       - run: go test ./... -count=1 -race
+
+      # 🎯T60: the benchmarks compile and run for one iteration on every
+      # push, so a change that breaks the perf harness fails here rather
+      # than the next time someone re-locks the baseline. No value is
+      # compared (-values=false): a hosted runner's ns/op says nothing
+      # about the reference machine, and the corpus here is the repository
+      # at this commit, which is a different corpus from the one the
+      # baseline was recorded against — its allocation counts move with
+      # it. What CI can honestly decide is that every benchmark named in
+      # the baseline still exists and still runs, and that is what it
+      # checks. The values are locked on the reference machine by
+      # `make bench-gate`; docs/perf/baseline.md names it.
+      - name: Benchmarks run (existence only)
+        run: |
+          mkdir -p ../bin
+          go test -run '^$' -bench . -benchmem -benchtime=1x -count=1 \
+            -timeout=60m ./perf/ ./model/ > ../bin/bench.txt
+          go run ./cmd/benchgate -base ../docs/perf/baseline.txt \
+            -new ../bin/bench.txt -values=false
