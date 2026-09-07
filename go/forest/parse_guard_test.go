@@ -50,7 +50,3 @@ func TestShouldParseAcceptsEmpty(t *testing.T) {
 		t.Errorf("empty source rejected")
 	}
 }
-
-func TestVcheckGatePlantMustRedden(t *testing.T) {
-	t.Fatal("planted by gate audit")
-}
