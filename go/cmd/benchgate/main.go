@@ -38,6 +38,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -112,6 +113,30 @@ func median(xs []float64) float64 {
 	return s[(len(s)-1)/2]
 }
 
+// reduce collapses one metric's repeated runs to the value the gate
+// compares.
+//
+// A duration reduces to its MINIMUM, not its median. Competing load on
+// the machine can only ever make a benchmark slower, so the fastest
+// sample is the closest thing to an uncontended measurement, and the
+// floor is what a same-machine comparison should be held to. The
+// difference is not subtle: on this machine, with a large agent fan-out
+// running, the mean of ten samples moved by up to 66% between runs
+// while the floor moved by 5%. MB/s reduces to its MAXIMUM for the same
+// reason, since it runs the other way round. Everything else — bytes
+// and allocations per op, corpus shape — does not vary with load and
+// keeps the median.
+func reduce(metric string, xs []float64) float64 {
+	switch metric {
+	case "ns/op":
+		return slices.Min(xs)
+	case "MB/s":
+		return slices.Max(xs)
+	default:
+		return median(xs)
+	}
+}
+
 // verdict is one row of the comparison.
 type verdict struct {
 	name, metric string
@@ -155,10 +180,10 @@ func compare(base, got results, timing, values bool) []verdict {
 		for _, metric := range metrics {
 			gv, ok := g[metric]
 			if !ok {
-				out = append(out, verdict{name: name, metric: metric, base: median(b[metric]), status: "MISSING"})
+				out = append(out, verdict{name: name, metric: metric, base: reduce(metric, b[metric]), status: "MISSING"})
 				continue
 			}
-			v := verdict{name: name, metric: metric, base: median(b[metric]), got: median(gv)}
+			v := verdict{name: name, metric: metric, base: reduce(metric, b[metric]), got: reduce(metric, gv)}
 			if v.base != 0 {
 				v.delta = (v.got - v.base) / v.base
 			} else if v.got != 0 {

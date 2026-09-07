@@ -49,6 +49,28 @@ func TestParseCollapsesRepeatsAndDropsProcSuffix(t *testing.T) {
 	}
 }
 
+// A benchmark's samples are reduced to their floor, not their middle:
+// competing load only ever makes a run slower, so the fastest sample is
+// the closest thing to an uncontended one. Allocation counts, which do
+// not move with load, keep the median.
+func TestDurationsReduceToTheirFloor(t *testing.T) {
+	r, err := parse(strings.NewReader(sampleBase))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reduce("ns/op", r["BenchmarkParse"]["ns/op"]); got != 900000 {
+		t.Fatalf("ns/op reduced to %v, want the minimum 900000", got)
+	}
+	if got := reduce("allocs/op", r["BenchmarkParse"]["allocs/op"]); got != 400 {
+		t.Fatalf("allocs/op reduced to %v, want 400", got)
+	}
+	// One contended sample is not a regression while the floor holds.
+	contended := strings.Replace(sampleBase, "1100000 ns/op", "9100000 ns/op", 1)
+	if s := statuses(t, sampleBase, contended, true)["BenchmarkParse ns/op"]; s != "ok" {
+		t.Fatalf("one contended sample: status %q", s)
+	}
+}
+
 func TestAllocationsLockBothWays(t *testing.T) {
 	// Allocations are a property of the code. A fifth more is a
 	// regression; a fifth fewer is an improvement that must be re-locked

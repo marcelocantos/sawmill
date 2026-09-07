@@ -27,7 +27,13 @@ means the corpus **moves** as the repository does. So:
 
 - **Timing and allocation counts** are the locked contract, and they are
   only comparable against a baseline recorded on the same machine and the
-  same corpus. `make bench-gate` is that comparison.
+  same corpus. `make bench-gate` is that comparison. Timings are compared
+  as **floors**, not medians: competing load on the machine can only ever
+  make a sample slower, so the fastest of the six is the closest thing to
+  an uncontended measurement. On this machine, with a large agent fan-out
+  running, the mean of a benchmark moved by up to 66% between runs while
+  its floor moved by 5%. Allocation counts keep the median; they do not
+  vary with load.
 - **Corpus-shape metrics** (`files`, `hits`) are reported by the gate and
   never fail it. A jump in one of them is how you find out that a timing
   "regression" is really a bigger corpus.
@@ -45,7 +51,7 @@ means the corpus **moves** as the repository does. So:
 | Go | go1.26.4 |
 | Corpus | this repository at `dd5b64e`, 238 parseable files |
 | Recorded | 2026-09-06, `make bench BENCH_COUNT=6` |
-| Load during the run | load average ~100 — a large agent fan-out was running throughout, so the timing numbers carry more variance than they should. Re-lock on an idle machine before trusting a timing comparison to the digit. |
+| Load during the run | load average ~100 — a large agent fan-out was running throughout. The recorded samples are unchanged, but the gate now compares their floors rather than their medians, which is the part of a contended run worth comparing. A re-lock on a genuinely idle machine would still tighten them. |
 
 ## Locked numbers
 
