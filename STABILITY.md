@@ -93,6 +93,7 @@ Snapshot as of v0.18.0.
 |---|---|---|
 | Default listen address | `127.0.0.1:8765` (HTTP) | **Stable** |
 | MCP endpoint path | `/mcp` (streamable HTTP) | **Stable** |
+| `Host`/`Origin` check on a loopback bind | non-loopback `Host`, or an `Origin` sawmill did not serve → 403 | **Needs review** — new; anti-DNS-rebinding |
 | Store path | `~/.sawmill/stores/<hash>/store.db` | **Stable** |
 | Backup dir | `~/.sawmill/backups/<hash>/` | **Stable** |
 | Backup suffix | `.bak` | **Stable** |

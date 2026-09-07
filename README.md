@@ -143,6 +143,12 @@ AI Agent ──HTTP──▶ sawmill serve (HTTP MCP server, port 8765)
 
 - `sawmill serve` is the HTTP MCP server, listening on `127.0.0.1:8765`
   (overridable with `--addr`). Started by `brew services start sawmill`.
+  On a loopback bind it answers 403 to any request whose `Host` is not a
+  loopback address on that port, or whose `Origin` is a page it did not
+  serve — otherwise a web page you visit could reach it by pointing a
+  name it controls at 127.0.0.1 (DNS rebinding). A deliberate
+  non-loopback `--addr` is unguarded, since being reachable under other
+  names is then the point.
 - Each MCP session runs in its own handler with per-session pending
   changes/backups; sessions targeting the same project root share a
   parsed model via the internal model pool (amortised parsing).

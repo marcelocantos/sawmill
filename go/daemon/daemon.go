@@ -13,6 +13,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"sync"
@@ -23,6 +25,7 @@ import (
 	mcpsrv "github.com/mark3labs/mcp-go/server"
 
 	"github.com/marcelocantos/sawmill/fdusage"
+	"github.com/marcelocantos/sawmill/httpguard"
 	"github.com/marcelocantos/sawmill/mcp"
 	"github.com/marcelocantos/sawmill/model"
 	"github.com/marcelocantos/sawmill/modelpool"
@@ -30,11 +33,21 @@ import (
 
 const serverName = "sawmill"
 
+// mcpEndpointPath is where the streamable-HTTP transport is served. It
+// matches mcp-go's own default; sawmill mounts the handler itself so it
+// can put the Host/Origin guard in front of it.
+const mcpEndpointPath = "/mcp"
+
+// unknownPort is the "pick one for me" port: the address a client must
+// name is not decided until the listener is open, so it cannot be checked.
+const unknownPort = "0"
+
 // Server bundles the mcp-go MCPServer, its HTTP transport, the model pool,
 // and the per-session handler registry.
 type Server struct {
 	mcp      *mcpsrv.MCPServer
 	http     *mcpsrv.StreamableHTTPServer
+	httpSrv  *http.Server
 	pool     *modelpool.Pool
 	sessions *sessionRegistry
 }
@@ -57,6 +70,9 @@ const SessionIdleTimeout = 30 * time.Minute
 
 // sessionSweepInterval is how often idle sessions are looked for.
 const sessionSweepInterval = 2 * time.Minute
+
+// readHeaderTimeout bounds header reads on the MCP listener.
+const readHeaderTimeout = 10 * time.Second
 
 // sessionEntry is one session's handler plus the time of its last tool call.
 type sessionEntry struct {
@@ -189,11 +205,20 @@ func New(version string) *Server {
 
 	mcp.RegisterTools(srv, resolve)
 
-	httpSrv := mcpsrv.NewStreamableHTTPServer(srv, mcpsrv.WithHeartbeatInterval(30*time.Second))
+	// The *http.Server is ours rather than mcp-go's own, so Start serves
+	// the handler serveHandler builds — the MCP transport behind the
+	// Host/Origin guard — instead of routing straight to the transport.
+	// mcp-go still owns its lifecycle, so Shutdown is unchanged.
+	httpSrv := &http.Server{ReadHeaderTimeout: readHeaderTimeout}
+	stream := mcpsrv.NewStreamableHTTPServer(srv,
+		mcpsrv.WithHeartbeatInterval(30*time.Second),
+		mcpsrv.WithStreamableHTTPServer(httpSrv),
+	)
 
 	return &Server{
 		mcp:      srv,
-		http:     httpSrv,
+		http:     stream,
+		httpSrv:  httpSrv,
 		pool:     pool,
 		sessions: sessions,
 	}
@@ -210,10 +235,40 @@ func poolLoader(pool *modelpool.Pool) mcp.ModelLoader {
 	}
 }
 
+// serveHandler builds the HTTP surface for a daemon bound to addr: the
+// streamable-HTTP MCP transport at /mcp, behind the Host/Origin guard.
+//
+// The guard is applied only for a loopback bind, which is the case it
+// exists for: sawmill has no authentication because only this machine can
+// reach it, and that reasoning fails against DNS rebinding from a page the
+// user visits. A deliberate non-loopback --addr is the operator asking to
+// be reached under other names, so guarding it would only break the thing
+// they asked for. A port of 0 is likewise unguardable, since the port a
+// client must name is not known until the listener is open.
+func (s *Server) serveHandler(addr string) (http.Handler, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("listen address %q: %w", addr, err)
+	}
+	var handler http.Handler = s.http
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() && port != unknownPort {
+		handler = httpguard.New(&httpguard.Args{Port: port}, handler)
+	}
+	mux := http.NewServeMux()
+	mux.Handle(mcpEndpointPath, handler)
+	return mux, nil
+}
+
 // Start runs the HTTP server on addr (e.g. "127.0.0.1:8765"). Blocks until
 // SIGINT or SIGTERM.
 func (s *Server) Start(addr string) error {
-	log.Printf("sawmill HTTP MCP server listening on http://%s/mcp", addr)
+	handler, err := s.serveHandler(addr)
+	if err != nil {
+		return err
+	}
+	s.httpSrv.Handler = handler
+
+	log.Printf("sawmill HTTP MCP server listening on http://%s%s", addr, mcpEndpointPath)
 
 	errCh := make(chan error, 1)
 	go func() {
