@@ -209,7 +209,13 @@ const ctxSetupTemplate = `
 `
 
 // RunCodegen executes a codegen program against the forest (without LSP).
-func RunCodegen(f *forest.Forest, program string) ([]forest.FileChange, error) {
+//
+// root is the bound project root. Every file the program asks to create
+// is confined to it; a program that names a path outside fails the whole
+// run rather than having that one path dropped, because a codegen run is
+// applied atomically and a partially honoured program is not what the
+// author asked for.
+func RunCodegen(f *forest.Forest, program string, root string) ([]forest.FileChange, error) {
 	vm, err := quickjs.NewVM()
 	if err != nil {
 		return nil, fmt.Errorf("creating QuickJS VM: %w", err)
@@ -303,13 +309,11 @@ func RunCodegen(f *forest.Forest, program string) ([]forest.FileChange, error) {
 		}
 	}
 
-	for path, content := range collector.newFiles {
-		changes = append(changes, forest.FileChange{
-			Path:      path,
-			Original:  nil,
-			NewSource: []byte(content),
-		})
+	newChanges, err := newFileChanges(collector, root)
+	if err != nil {
+		return nil, err
 	}
+	changes = append(changes, newChanges...)
 
 	return changes, nil
 }
@@ -485,13 +489,11 @@ func RunCodegenWithLSP(f *forest.Forest, program string, lspPool *lspclient.Pool
 			})
 		}
 	}
-	for path, content := range collector.newFiles {
-		changes = append(changes, forest.FileChange{
-			Path:      path,
-			Original:  nil,
-			NewSource: []byte(content),
-		})
+	newChanges, err := newFileChanges(collector, root)
+	if err != nil {
+		return nil, err
 	}
+	changes = append(changes, newChanges...)
 	return changes, nil
 }
 
@@ -1125,4 +1127,39 @@ func buildFilePathsJSON(f *forest.Forest) string {
 		return "[]"
 	}
 	return string(data)
+}
+
+// newFileChanges turns the collector's ctx.addFile() calls into changes,
+// resolving each path against the bound project root.
+//
+// The paths arrive from a JavaScript program and used to be stored and
+// applied verbatim: a relative path resolved against the process working
+// directory rather than the root, and "../.." or an absolute path left
+// the tree entirely. Since a new file carries Original nil, it also
+// skipped apply's staleness check, so creating a file at an arbitrary
+// writable path — a git hook, a shell rc file — was unguarded, which is
+// a code execution primitive and not merely a stray write.
+func newFileChanges(collector *editCollector, root string) ([]forest.FileChange, error) {
+	// Sorted so a program that adds several files produces the same
+	// change order on every run, and so the first rejection reported is
+	// deterministic.
+	paths := make([]string, 0, len(collector.newFiles))
+	for path := range collector.newFiles {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+
+	changes := make([]forest.FileChange, 0, len(paths))
+	for _, path := range paths {
+		abs, err := forest.ConfinePath(root, path)
+		if err != nil {
+			return nil, fmt.Errorf("addFile(%q): %w", path, err)
+		}
+		changes = append(changes, forest.FileChange{
+			Path:      abs,
+			Original:  nil,
+			NewSource: []byte(collector.newFiles[path]),
+		})
+	}
+	return changes, nil
 }

@@ -221,6 +221,21 @@ type ApplyManifest struct {
 //
 // Returns the manifest (consumed by UndoFromBackups) on success.
 func ApplyWithBackup(root string, changes []FileChange) (*ApplyManifest, error) {
+	// Step -1: Confinement. Every path must resolve inside root before
+	// anything is staged, so an escaping path aborts the whole apply
+	// rather than being caught partway through — apply is documented as
+	// atomic and must stay that way.
+	//
+	// This is defence in depth: producers confine their own paths too.
+	// It is here because apply is the single place every change set
+	// passes through on its way to os.Rename, and because the staleness
+	// check above cannot stand in for it — a change with Original nil
+	// (any new file) skips that check entirely, so creating a file at an
+	// arbitrary path was completely unguarded.
+	if err := ConfineChanges(root, changes); err != nil {
+		return nil, err
+	}
+
 	// Step 0: Optimistic-concurrency pre-flight. Read-only; nothing is written
 	// until every target is confirmed to still match what the preview saw.
 	for _, change := range changes {

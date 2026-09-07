@@ -4,6 +4,9 @@
 package codegen
 
 import (
+	"errors"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -74,7 +77,7 @@ func TestCodegenRenameAcrossFiles(t *testing.T) {
 		for (var i = 0; i < refs.length; i++) {
 			refs[i].replaceName("bar");
 		}
-	`)
+	`, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +114,7 @@ func TestCodegenQueryWithGlob(t *testing.T) {
 		for (var i = 0; i < tests.length; i++) {
 			tests[i].remove();
 		}
-	`)
+	`, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,20 +133,21 @@ func TestCodegenQueryWithGlob(t *testing.T) {
 }
 
 func TestCodegenAddNewFile(t *testing.T) {
+	root := t.TempDir()
 	f := makeForest([]struct{ path, source string }{
 		{"main.py", "pass\n"},
 	})
 
 	changes, err := RunCodegen(f, `
 		ctx.addFile("new_module.py", "# Generated\ndef generated():\n    pass\n");
-	`)
+	`, root)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	var newFile *forest.FileChange
 	for i := range changes {
-		if changes[i].Path == "new_module.py" {
+		if changes[i].Path == filepath.Join(root, "new_module.py") {
 			newFile = &changes[i]
 			break
 		}
@@ -157,6 +161,7 @@ func TestCodegenAddNewFile(t *testing.T) {
 }
 
 func TestCodegenReadFile(t *testing.T) {
+	root := t.TempDir()
 	f := makeForest([]struct{ path, source string }{
 		{"config.py", "DB_HOST = 'localhost'\n"},
 	})
@@ -166,14 +171,14 @@ func TestCodegenReadFile(t *testing.T) {
 		if (content && content.includes("localhost")) {
 			ctx.addFile("warning.txt", "Config uses localhost!\n");
 		}
-	`)
+	`, root)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	var warning *forest.FileChange
 	for i := range changes {
-		if changes[i].Path == "warning.txt" {
+		if changes[i].Path == filepath.Join(root, "warning.txt") {
 			warning = &changes[i]
 			break
 		}
@@ -196,7 +201,7 @@ func TestCodegenFieldsAndMethods(t *testing.T) {
 			var fieldNames = fields.map(function(f) { return f.name; }).join(", ");
 			user.insertBefore("// Fields: " + fieldNames);
 		}
-	`)
+	`, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +226,7 @@ func TestCodegenAddField(t *testing.T) {
 		if (types.length > 0) {
 			types[0].addField("email", "String");
 		}
-	`)
+	`, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +248,7 @@ func TestCodegenGenImport(t *testing.T) {
 
 	changes, err := RunCodegen(f, `
 		ctx.addImport("lib.rs", "std::collections::HashMap");
-	`)
+	`, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +273,7 @@ func TestCodegenAddFieldWithDoc(t *testing.T) {
 		if (types.length > 0) {
 			types[0].addField("email", "String", "The user's email address.");
 		}
-	`)
+	`, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,6 +292,7 @@ func TestCodegenAddFieldWithDoc(t *testing.T) {
 }
 
 func TestCodegenReadFieldDocs(t *testing.T) {
+	root := t.TempDir()
 	f := makeRustForest([]struct{ path, source string }{
 		{"lib.rs", "struct User {\n    /// The user's name.\n    name: String,\n    age: u32,\n}\n"},
 	})
@@ -301,14 +307,14 @@ func TestCodegenReadFieldDocs(t *testing.T) {
 			}
 			ctx.addFile("fields.txt", docs.join("\n") + "\n");
 		}
-	`)
+	`, root)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	var fieldsFile *forest.FileChange
 	for i := range changes {
-		if changes[i].Path == "fields.txt" {
+		if changes[i].Path == filepath.Join(root, "fields.txt") {
 			fieldsFile = &changes[i]
 			break
 		}
@@ -403,5 +409,36 @@ func TestStructuralCheckRenamedFunctionMissingCallUpdate(t *testing.T) {
 	}
 	if !foundCaller {
 		t.Errorf("warning should mention caller.py: %v", warnings)
+	}
+}
+
+// TestCodegenAddFileCannotEscapeRoot is the end-to-end assertion for the
+// primary attack path: a codegen program names a path outside the bound
+// project root, and the run must fail rather than emit a change that
+// apply would happily write. Creating a file at an arbitrary writable
+// path — a git hook, a shell rc file — is code execution, so a dropped
+// path or a re-rooted guess would both be wrong answers here.
+func TestCodegenAddFileCannotEscapeRoot(t *testing.T) {
+	f := makeForest([]struct{ path, source string }{
+		{"main.py", "pass\n"},
+	})
+	root := t.TempDir()
+
+	for _, target := range []string{
+		"../escaped.py",
+		"../../../../../../tmp/escaped.py",
+		"/tmp/escaped.py",
+	} {
+		changes, err := RunCodegen(f, `
+			ctx.addFile(`+strconv.Quote(target)+`, "# pwned\n");
+		`, root)
+		if err == nil {
+			t.Errorf("addFile(%q) produced %d changes and no error; the whole run must fail",
+				target, len(changes))
+			continue
+		}
+		if !errors.Is(err, forest.ErrEscapesRoot) {
+			t.Errorf("addFile(%q) error = %v, want ErrEscapesRoot", target, err)
+		}
 	}
 }
