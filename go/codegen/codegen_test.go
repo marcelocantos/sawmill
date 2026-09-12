@@ -4,7 +4,6 @@
 package codegen
 
 import (
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -75,7 +74,7 @@ func TestCodegenRenameAcrossFiles(t *testing.T) {
 		for (var i = 0; i < refs.length; i++) {
 			refs[i].replaceName("bar");
 		}
-	`, t.TempDir())
+	`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +111,7 @@ func TestCodegenQueryWithGlob(t *testing.T) {
 		for (var i = 0; i < tests.length; i++) {
 			tests[i].remove();
 		}
-	`, t.TempDir())
+	`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,21 +134,16 @@ func TestCodegenAddNewFile(t *testing.T) {
 		{"main.py", "pass\n"},
 	})
 
-	// A generated path is stored resolved against the project root, because
-	// that path is what apply hands to os.Rename.
-	root := t.TempDir()
-	wantPath := filepath.Join(root, "new_module.py")
-
 	changes, err := RunCodegen(f, `
 		ctx.addFile("new_module.py", "# Generated\ndef generated():\n    pass\n");
-	`, root)
+	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	var newFile *forest.FileChange
 	for i := range changes {
-		if changes[i].Path == wantPath {
+		if changes[i].Path == "new_module.py" {
 			newFile = &changes[i]
 			break
 		}
@@ -167,21 +161,19 @@ func TestCodegenReadFile(t *testing.T) {
 		{"config.py", "DB_HOST = 'localhost'\n"},
 	})
 
-	root := t.TempDir()
-
 	changes, err := RunCodegen(f, `
 		var content = ctx.readFile("config.py");
 		if (content && content.includes("localhost")) {
 			ctx.addFile("warning.txt", "Config uses localhost!\n");
 		}
-	`, root)
+	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	var warning *forest.FileChange
 	for i := range changes {
-		if changes[i].Path == filepath.Join(root, "warning.txt") {
+		if changes[i].Path == "warning.txt" {
 			warning = &changes[i]
 			break
 		}
@@ -204,7 +196,7 @@ func TestCodegenFieldsAndMethods(t *testing.T) {
 			var fieldNames = fields.map(function(f) { return f.name; }).join(", ");
 			user.insertBefore("// Fields: " + fieldNames);
 		}
-	`, t.TempDir())
+	`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +221,7 @@ func TestCodegenAddField(t *testing.T) {
 		if (types.length > 0) {
 			types[0].addField("email", "String");
 		}
-	`, t.TempDir())
+	`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +243,7 @@ func TestCodegenGenImport(t *testing.T) {
 
 	changes, err := RunCodegen(f, `
 		ctx.addImport("lib.rs", "std::collections::HashMap");
-	`, t.TempDir())
+	`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +268,7 @@ func TestCodegenAddFieldWithDoc(t *testing.T) {
 		if (types.length > 0) {
 			types[0].addField("email", "String", "The user's email address.");
 		}
-	`, t.TempDir())
+	`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,8 +291,6 @@ func TestCodegenReadFieldDocs(t *testing.T) {
 		{"lib.rs", "struct User {\n    /// The user's name.\n    name: String,\n    age: u32,\n}\n"},
 	})
 
-	root := t.TempDir()
-
 	changes, err := RunCodegen(f, `
 		var types = ctx.findType("User");
 		if (types.length > 0) {
@@ -311,14 +301,14 @@ func TestCodegenReadFieldDocs(t *testing.T) {
 			}
 			ctx.addFile("fields.txt", docs.join("\n") + "\n");
 		}
-	`, root)
+	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	var fieldsFile *forest.FileChange
 	for i := range changes {
-		if changes[i].Path == filepath.Join(root, "fields.txt") {
+		if changes[i].Path == "fields.txt" {
 			fieldsFile = &changes[i]
 			break
 		}
