@@ -82,6 +82,12 @@ This launches `sawmill serve --addr 127.0.0.1:8765`, the HTTP MCP
 server. It starts automatically on login and persists parsed state
 across sessions.
 
+On a host where Supervisor manages the other development services, run
+`supervisor/install.sh` from a Sawmill checkout after installing the formula.
+The installer stops the Homebrew service, installs the tracked Supervisor
+program, and starts the Homebrew Sawmill binary under Supervisor on the same
+address. Check it with `supervisorctl status sawmill`.
+
 Confirm it's listening:
 
 ```bash
