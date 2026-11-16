@@ -47,10 +47,10 @@ go/
 tapper/
   install.rb        — formula install stanza (tapper input)
   formula_includes.rb — formula service block (tapper input)
-supervisor/
-  sawmill.ini       — local Supervisor service template
+launchd/
+  com.marcelocantos.sawmill.plist — LaunchAgent template for the dev host
   run-sawmill.sh   — Homebrew binary launcher for the shared MCP port
-  install.sh       — render, stop brew services, activate Supervisor
+  install.sh       — render, stop brew services, load the LaunchAgent
 docs/
   design.md         — Architecture and design rationale
   targets.md        — Convergence targets
@@ -64,9 +64,12 @@ on `127.0.0.1:8765` by default. Stdio-based MCP clients (Claude Code, etc.)
 connect through a transparent gateway such as mcpbridge, which translates
 stdio ↔ streamable HTTP without altering the protocol.
 
-On this development host, `supervisor/install.sh` transfers the shared port
-from `brew services` to Supervisor. The Supervisor program launches the
-installed Homebrew binary. Keep tree builds on another address.
+On this development host, `launchd/install.sh` transfers the shared port
+from `brew services` to the hand-written LaunchAgent
+`com.marcelocantos.sawmill`, which launches the installed Homebrew binary.
+Restart it with `launchctl kickstart -k gui/$(id -u)/com.marcelocantos.sawmill`
+(or `svc restart sawmill` where the `svc` helper is installed). Keep tree
+builds on another address.
 
 Each MCP session must call `parse(path=...)` once to bind itself to a
 project root. The server lazily loads and shares a `CodebaseModel` per

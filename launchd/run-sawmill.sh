@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run the installed release on the shared MCP port. A tree build must use
+# Run the installed release (under launchd) on the shared MCP port. A tree build must use
 # another address so every MCP client sees the same released service.
 set -eu
 
