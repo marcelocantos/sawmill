@@ -9,6 +9,7 @@ export GOWORK = off
 
 build:
 	cd go && go build -ldflags="-s -w -X main.version=dev" -o ../bin/sawmill ./cmd/sawmill
+	./scripts/sign.sh com.marcelocantos.sawmill bin/sawmill
 
 # Mirror CI's exact invocation (.github/workflows/go.yml) so failures
 # surface locally before a push, not on the PR.

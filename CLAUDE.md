@@ -20,6 +20,16 @@ surface locally first. Enable with `git config core.hooksPath scripts/hooks`.
 
 Requires Go 1.26+.
 
+Every macOS binary built here is signed with Canticode's Developer ID under the
+fixed identifier `com.marcelocantos.sawmill` (`scripts/sign.sh`, called by
+`make build`), so macOS privacy grants survive a rebuild instead of being
+re-asked for each new ad hoc hash. Use the same identifier for any other
+local build or install path. A `signed ...` line means success; `could not
+sign` means the binary stayed ad hoc (missing identity; the build still
+succeeds). Release tarballs are built in CI (`.github/workflows/release.yml`),
+which has no certificate, so the Homebrew binary stays ad hoc until that
+changes.
+
 ## Project layout
 
 ```
