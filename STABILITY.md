@@ -20,6 +20,7 @@ Snapshot as of v0.18.0.
 | `sawmill --help` | Usage | **Stable** |
 | `sawmill --help-agent` | Agent guide | **Stable** |
 | `--addr HOST:PORT` (serve) | string, default `127.0.0.1:8765` | **Stable** |
+| `--debug-addr HOST:PORT` (serve) | string, default `127.0.0.1:8766`; empty disables the diagnostics listener | **Stable** |
 | `sawmill merge --base --local --remote --output [--language] [--marker-style]` | git mergetool driver | **Needs review** — new in v0.12.0; CLI shape may settle after real-world mergetool use |
 | `sawmill merge-driver %O %A %B %P` | git low-level merge driver | **Needs review** — new in v0.12.0; positional contract follows gitattributes(5) but error/exit semantics may evolve |
 
@@ -32,6 +33,15 @@ Snapshot as of v0.18.0.
 | `rename_file` | `from`, `to` | `format` | **Stable** |
 | `query` | — | `kind`, `name`, `file`, `raw_query`, `capture`, `path`, `format` | **Stable** |
 | `find_symbol` | `symbol` | `kind` | **Stable** |
+| `index_status` | — | `format` | **Stable** |
+| `central_symbols` | — | `path_glob`, `kind`, `limit`, `format` | **Stable** |
+| `graph_expand` | `symbol` | `direction`, `edge_kind`, `symbol_kind`, `source`, `format` | **Stable** |
+| `search_code` | `query` | `kind`, `path_glob`, `limit`, `format` | **Stable** |
+| `semantic_search` | `query` | `kind`, `path_glob`, `limit`, `format` | **Stable** — `why` includes `summary` when a summary vector hits; the vector tier runs only when `SAWMILL_EMBED_MODEL` is set |
+| `teach_concept` | `name`, `aliases` | `description` | **Stable** |
+| `list_concepts` | — | — | **Stable** |
+| `delete_concept` | `name` | — | **Stable** |
+| `find_by_concept` | `query` | `limit`, `scope`, `format` | **Stable** |
 | `find_references` | `symbol` | `include_libraries` | **Stable** — `include_libraries` (default `false`) is new in v0.13.0; default behaviour now restricts hits to owned-scope files |
 | `dependency_usage` | `package` | `path` | **Stable** |
 | `transform` | — | `path`, `kind`, `name`, `file`, `raw_query`, `capture`, `action`, `code`, `before`, `after`, `transform_fn`, `format` | **Stable** |
@@ -118,8 +128,8 @@ Snapshot as of v0.18.0.
 - **QuickJS ES version**: The JS runtime is ES5-only (no `let`, `const`,
   arrow functions). Evaluate upgrading before 1.0 — changing later would
   break user-saved recipes and conventions.
-- **File watcher robustness**: The watcher is new and lightly tested (4
-  tests). Needs soak time before 1.0.
+- **File watcher robustness**: The watcher has 10 tests. Needs soak
+  time before 1.0.
 - **`migrate_type` / `$placeholder` pattern language**: The `$placeholder`
   pattern syntax (shared by `migrate_type`, `migrate_pattern`,
   `teach_equivalence`, `apply_equivalence`) is new and may need refinement
@@ -159,7 +169,7 @@ Snapshot as of v0.18.0.
   currently emits all decl-kind symbols (functions, types, methods,
   fields) without filtering for language-specific public/exported
   visibility — heuristic public-only filters per language are deferred
-  until a clear convention emerges across all five adapters.
+  until a clear convention emerges across the language adapters.
 
 ## Out of scope for 1.0
 

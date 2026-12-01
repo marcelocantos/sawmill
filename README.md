@@ -25,8 +25,8 @@ changes that preserve formatting, comments, and whitespace.
 - **Behavioural equivalence**: `behavioural_equiv` drives two implementations on a shared input tape and reports per-horizon divergence (migration-fidelity oracle; not AST `semantic_diff`)
 - **Teach by example**: Point at existing code, name the variable parts,
   get a reusable template
-- **Conventions**: Define enforceable rules as JavaScript checks, verified
-  on every apply
+- **Conventions**: JavaScript checks you run with `check_conventions`.
+  `apply` does not run them and does not block on them
 - **Code generation**: JavaScript programs with a rich `ctx` API for
   coordinated multi-file edits
 - **Safe by default**: Diff preview before every write, backup/undo on
@@ -151,9 +151,13 @@ AI Agent ──HTTP──▶ sawmill serve (HTTP MCP server, port 8765)
 
 - `sawmill serve` is the HTTP MCP server, listening on `127.0.0.1:8765`
   (overridable with `--addr`). Started by `brew services start sawmill`.
+  Diagnostics (pprof) listen on `127.0.0.1:8766` unless `--debug-addr`
+  is empty.
 - Each MCP session runs in its own handler with per-session pending
   changes/backups; sessions targeting the same project root share a
-  parsed model via the internal model pool (amortised parsing).
+  model via the internal model pool. Source and symbols stay in SQLite.
+  Trees are parsed on demand and kept in a bounded LRU, not resident
+  for every file.
 - Stdio-only MCP clients connect through a transparent gateway such as
   [mcpbridge](https://github.com/marcelocantos/mcpbridge).
 
@@ -171,7 +175,7 @@ call `apply` to write changes, `undo` to revert.
 | `find_symbol` | Find all definitions of a symbol by name |
 | `find_references` | Find all usages of a symbol by name |
 | `search_code` | Full-text search over symbol name, signature, and leading doc; camelCase/snake_case subwords are individually searchable |
-| `semantic_search` | Natural-language hybrid search fusing BM25, vector embeddings, and 1-hop graph expansion (RRF); each hit shows which signals fired. Vector tier needs `SAWMILL_EMBED_MODEL` set |
+| `semantic_search` | Natural-language hybrid search fusing BM25, vector embeddings, summary embeddings, and 1-hop graph expansion (RRF); each hit shows which signals fired (`bm25`, `vec`, `summary`, `graph`). Vector tier needs `SAWMILL_EMBED_MODEL` set |
 | `find_by_concept` | Concept-level search — expands a query through curated + built-in concept dictionaries, ranks symbols by alias hits across the whole body |
 | `teach_concept` / `list_concepts` / `delete_concept` | Manage the project-extensible concept dictionary that `find_by_concept` expands |
 | `graph_expand` | Walk the symbol reference graph (forward/reverse) over call/type-use/import edges; `source` switches syntactic ↔ LLM knowledge graph |

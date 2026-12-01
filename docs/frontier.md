@@ -1,5 +1,7 @@
 # Sawmill Frontier Roadmap
 
+> Snapshot of April 2026. Current architecture is CLAUDE.md. Current targets are bullseye.yaml. Multi-root tools and `get_agent_prompt` have since shipped, and `ctx.typeOf` exists.
+
 **Date:** April 2026
 **Status:** Frontiers A, B, C complete. E and D are next.
 
@@ -9,7 +11,7 @@
 |---|---|
 | **A. Rich ctx API** | `.fields()`, `.methods()`, `.addField()`, `.addMethod()`, `ctx.addImport()`, doc comment support |
 | **B. Teach by example** | `teach_by_example` tool with case-aware template extraction and multi-file patterns |
-| **C. Convention invariants** | `teach_convention`, `check_conventions`, convention checking on `apply` |
+| **C. Convention invariants** | `teach_convention` and `check_conventions`. `apply` does not run them |
 
 ## Active Frontier
 

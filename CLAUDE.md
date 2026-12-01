@@ -35,7 +35,7 @@ changes.
 ```
 go/
   cmd/sawmill/main.go — CLI entry point (serve, version)
-  mcp/              — MCP server (66 tools)
+  mcp/              — MCP server (68 tools)
     server.go       — Per-session Handler + tool registration with mcp-go
     tools.go        — All tool handler implementations
     helpers.go      — Batch transform helpers, parameter editing
@@ -62,8 +62,8 @@ launchd/
   run-sawmill.sh   — Homebrew binary launcher for the shared MCP port
   install.sh       — render, stop brew services, load the LaunchAgent
 docs/
-  design.md         — Architecture and design rationale
-  targets.md        — Convergence targets
+  design.md         — April 2026 design snapshot (current architecture is CLAUDE.md)
+bullseye.yaml       — Convergence targets
 agents-guide.md     — Reference for AI coding agents (embedded in binary)
 ```
 
@@ -90,7 +90,9 @@ Each session gets its own per-session state (pending changes, backups)
 while sharing the underlying model.
 
 Each model ties together:
-- A `Forest` of `ParsedFile`s (Tree-sitter CSTs + original source bytes)
+- Source and symbols in SQLite, with trees parsed on demand through a
+  bounded LRU (100). A transient forest is built only for codegen and
+  similar tools
 - A `Store` (SQLite: file metadata, symbol index, recipes, conventions)
 - A `Watcher` for live incremental updates (fsnotify with debouncing),
   confined to the project root and to owned scope: symlinks are not
@@ -107,7 +109,7 @@ All transforms produce diff previews. Changes are only written on explicit
 - JavaScript code generation receives a `ctx` object with `fields()`,
   `methods()`, `addField()`, `addMethod()`, `addImport()`, etc.
 - Pure Go dependencies throughout: modernc.org/quickjs, modernc.org/sqlite,
-  fsnotify, go-tree-sitter
+  fsnotify, gotreesitter (via tscompat)
 
 ## Delivery
 
