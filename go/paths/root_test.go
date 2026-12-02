@@ -33,10 +33,27 @@ func TestValidateRootRejectsHomeDirectory(t *testing.T) {
 }
 
 func TestValidateRootRejectsContainerDirectories(t *testing.T) {
-	for _, dir := range []string{"/Users", "/Applications", "/Volumes", "/home"} {
+	t.Setenv(paths.AllowAnyRootEnv, "")
+	for _, dir := range paths.ImplausibleContainers() {
 		if err := paths.ValidateRoot(dir); !errors.Is(err, paths.ErrImplausibleRoot) {
 			t.Errorf("ValidateRoot(%q) = %v, want ErrImplausibleRoot", dir, err)
 		}
+	}
+}
+
+// SAWMILL_ALLOW_ANY_ROOT skips the check for any non-empty value, including 0.
+// An unset variable does not.
+func TestValidateRootZeroOptsOutAndUnsetDoesNot(t *testing.T) {
+	root := string(filepath.Separator)
+	t.Setenv(paths.AllowAnyRootEnv, "0")
+	if err := paths.ValidateRoot(root); err != nil {
+		t.Fatalf("%s=0 skips the check, got %v", paths.AllowAnyRootEnv, err)
+	}
+	if err := os.Unsetenv(paths.AllowAnyRootEnv); err != nil {
+		t.Fatal(err)
+	}
+	if err := paths.ValidateRoot(root); err == nil {
+		t.Fatal("unset SAWMILL_ALLOW_ANY_ROOT must not skip ValidateRoot")
 	}
 }
 

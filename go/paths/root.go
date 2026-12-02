@@ -16,6 +16,16 @@ import (
 // container of projects rather than a project.
 var ErrImplausibleRoot = errors.New("paths: implausible project root")
 
+// ImplausibleContainers is the list of directories ValidateRoot rejects
+// as containers of unrelated trees. Callers that test the guard range
+// over this list rather than a second copy.
+func ImplausibleContainers() []string {
+	if runtime.GOOS == "windows" {
+		return []string{`C:\Users`, `C:\Program Files`}
+	}
+	return []string{"/Users", "/home", "/Applications", "/Volumes", "/System", "/Library", "/opt", "/usr", "/var", "/etc", "/private"}
+}
+
 // AllowAnyRootEnv opts out of the ValidateRoot check for a caller that really
 // does mean it. It exists so the rule is a guard rail rather than a wall.
 const AllowAnyRootEnv = "SAWMILL_ALLOW_ANY_ROOT"
@@ -51,13 +61,9 @@ func ValidateRoot(absRoot string) error {
 		}
 	}
 
-	// The directories that hold home directories, and the macOS application
-	// and volume roots. Each is a container of unrelated trees.
-	containers := []string{"/Users", "/home", "/Applications", "/Volumes", "/System", "/Library", "/opt", "/usr", "/var", "/etc", "/private"}
-	if runtime.GOOS == "windows" {
-		containers = []string{`C:\Users`, `C:\Program Files`}
-	}
-	for _, c := range containers {
+	// Each entry is a container of unrelated trees. The test ranges over
+	// this same list, so a path named here cannot pass unnoticed.
+	for _, c := range ImplausibleContainers() {
 		if strings.EqualFold(clean, filepath.Clean(c)) {
 			return fmt.Errorf("%w: %q holds unrelated trees, not one project", ErrImplausibleRoot, absRoot)
 		}
