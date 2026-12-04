@@ -36,10 +36,13 @@ type Repo struct {
 }
 
 // Open opens the git repository at path. The path must contain a .git
-// directory (or be inside a working tree — go-git discovers upward).
+// directory or gitdir file (or be inside a working tree — go-git discovers
+// upward). Linked worktrees keep HEAD in their own git dir and the branch
+// ref in the common git dir, so commondir support is on.
 func Open(path string) (*Repo, error) {
 	r, err := git.PlainOpenWithOptions(path, &git.PlainOpenOptions{
-		DetectDotGit: true,
+		DetectDotGit:          true,
+		EnableDotGitCommonDir: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("opening git repo at %s: %w", path, err)

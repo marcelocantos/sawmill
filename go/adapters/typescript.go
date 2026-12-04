@@ -13,9 +13,18 @@ import (
 )
 
 // TypeScriptAdapter implements LanguageAdapter for TypeScript source files.
-type TypeScriptAdapter struct{ baseAdapter }
+// ext is "tsx" when the adapter was chosen for a .tsx path; the zero value
+// parses TypeScript. TSX is a separate grammar: the TypeScript grammar
+// rejects JSX.
+type TypeScriptAdapter struct {
+	baseAdapter
+	ext string
+}
 
 func (a *TypeScriptAdapter) Language() *tree_sitter.Language {
+	if a.ext == "tsx" {
+		return tree_sitter.TsxLanguage()
+	}
 	return tree_sitter.TypescriptLanguage()
 }
 

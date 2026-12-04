@@ -6,6 +6,7 @@ package store
 import (
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 )
@@ -22,10 +23,10 @@ type VectorRow struct {
 // the text to embed, and the body hash that lets us skip work when nothing
 // has changed.
 type EmbedCandidate struct {
-	SymbolID  int64
-	FilePath  string
-	Text      string // signature + doc, ready to feed to the embedder
-	BodyHash  string
+	SymbolID int64
+	FilePath string
+	Text     string // signature + doc, ready to feed to the embedder
+	BodyHash string
 }
 
 // EmbedCandidates returns one row per symbol that has a non-empty FTS entry
@@ -125,7 +126,10 @@ func (s *Store) LookupEmbedding(symbolID int64, modelID string) (string, error) 
 		symbolID, modelID,
 	).Scan(&hash)
 	if err != nil {
-		return "", nil // treat ErrNoRows / etc as "not present"
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", err
 	}
 	return hash, nil
 }

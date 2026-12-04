@@ -18,6 +18,7 @@ import (
 	tree_sitter "github.com/marcelocantos/sawmill/tscompat"
 
 	"github.com/marcelocantos/sawmill/adapters"
+	"github.com/marcelocantos/sawmill/bisect"
 	"github.com/marcelocantos/sawmill/codegen"
 	"github.com/marcelocantos/sawmill/exemplar"
 	"github.com/marcelocantos/sawmill/forest"
@@ -27,7 +28,6 @@ import (
 	"github.com/marcelocantos/sawmill/lspclient"
 	"github.com/marcelocantos/sawmill/merge"
 	"github.com/marcelocantos/sawmill/model"
-	"github.com/marcelocantos/sawmill/bisect"
 	"github.com/marcelocantos/sawmill/rewrite"
 	"github.com/marcelocantos/sawmill/semdiff"
 	"github.com/marcelocantos/sawmill/store"
@@ -3227,7 +3227,7 @@ func depCollectQualifiedAccess(
 
 			su, ok := symbolUsage[symbolName]
 			if !ok {
-				su = &depSymbolUsage{Name: symbolName, Kind: depInferSymbolKind(symbolName)}
+				su = &depSymbolUsage{Name: symbolName, Kind: depInferSymbolKind(symbolName, node)}
 				symbolUsage[symbolName] = su
 			}
 			su.Sites = append(su.Sites, depSite{File: file.Path, Line: line})
@@ -3303,10 +3303,14 @@ func depNoteDirectImport(file *forest.ParsedFile, symbolUsage map[string]*depSym
 	su.Sites = append(su.Sites, depSite{File: file.Path, Line: 0})
 }
 
-// depInferSymbolKind heuristically classifies a symbol name:
-//   - Starts with uppercase → "type" (Go exported type convention)
-//   - Otherwise → "function"
-func depInferSymbolKind(name string) string {
+// depInferSymbolKind classifies an imported name from how it is used.
+// A selector that is the callee of a call is a function even when Go's
+// export convention capitalises it (fmt.Println). A remaining capitalised
+// name is reported as a type; anything else is a function.
+func depInferSymbolKind(name string, field tree_sitter.Node) string {
+	if selectorIsCall(field) {
+		return "function"
+	}
 	if len(name) > 0 {
 		ch := name[0]
 		if ch >= 'A' && ch <= 'Z' {
@@ -3314,6 +3318,24 @@ func depInferSymbolKind(name string) string {
 		}
 	}
 	return "function"
+}
+
+// selectorIsCall reports whether field's selector is the function of a
+// call_expression. field is the captured member name, not the call.
+func selectorIsCall(field tree_sitter.Node) bool {
+	sel := field.Parent()
+	if sel == nil {
+		return false
+	}
+	parent := sel.Parent()
+	if parent == nil || parent.Kind() != "call_expression" {
+		return false
+	}
+	fn := parent.ChildByFieldName("function")
+	if fn == nil {
+		return false
+	}
+	return fn.StartByte() == sel.StartByte() && fn.EndByte() == sel.EndByte()
 }
 
 // depCollectPublicExposure scans exported top-level functions/types in file for

@@ -149,8 +149,10 @@ func ForExtension(ext string) LanguageAdapter {
 		return &RustAdapter{}
 	case "go":
 		return &GoAdapter{}
-	case "ts", "tsx":
+	case "ts":
 		return &TypeScriptAdapter{}
+	case "tsx":
+		return &TypeScriptAdapter{ext: "tsx"}
 	case "cpp", "cc", "cxx", "hpp", "hxx", "h":
 		return &CppAdapter{}
 	case "java":

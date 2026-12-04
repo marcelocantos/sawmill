@@ -26,7 +26,7 @@ release-tap:
 
 bullseye:
 	@cd go && go build ./... && echo "✅ build"
-	@cd go && go test ./... -count=1 -race 2>&1 | tail -1 && echo "✅ tests"
+	@bash -o pipefail -c 'cd go && go test ./... -count=1 -race 2>&1 | tail -1' && echo "✅ tests"
 	@dirty=$$(git status --porcelain | grep -vE 'bullseye\.yaml$$' || true); \
 	if [ -z "$$dirty" ]; then echo "✓ working tree clean"; \
 	else \

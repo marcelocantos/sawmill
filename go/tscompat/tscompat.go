@@ -8,6 +8,8 @@
 package tscompat
 
 import (
+	"errors"
+
 	gts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars"
 )
@@ -328,6 +330,9 @@ func NewParser() *Parser {
 
 // SetLanguage sets the parser language. Returns an error if lang is nil.
 func (p *Parser) SetLanguage(lang *gts.Language) error {
+	if lang == nil {
+		return errors.New("tree-sitter language is nil")
+	}
 	p.lang = lang
 	return nil
 }

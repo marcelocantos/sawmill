@@ -1098,7 +1098,7 @@ func TestRenameFileTypeScript(t *testing.T) {
 
 func TestRenameFileCpp(t *testing.T) {
 	h, _ := testHandlerWithDir(t, map[string]string{
-		"util.h":  "void helper();\n",
+		"util.h":   "void helper();\n",
 		"main.cpp": "#include \"util.h\"\n\nint main() { helper(); }\n",
 	})
 
@@ -1713,6 +1713,24 @@ func main() {
 	if !strings.Contains(text, "Printf") {
 		t.Errorf("expected 'Printf' in output, got: %s", text)
 	}
+	functions := dependencyKindLine(text, "Functions")
+	types := dependencyKindLine(text, "Types")
+	if !strings.Contains(functions, "Println") || !strings.Contains(functions, "Printf") {
+		t.Errorf("Go calls must be functions, got:\n%s", text)
+	}
+	if strings.Contains(types, "Println") || strings.Contains(types, "Printf") {
+		t.Errorf("Go calls must not be types, got:\n%s", text)
+	}
+}
+
+func dependencyKindLine(report, label string) string {
+	prefix := "  " + label + ": "
+	for _, line := range strings.Split(report, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			return line
+		}
+	}
+	return ""
 }
 
 func TestDependencyUsageGoAliasedImport(t *testing.T) {

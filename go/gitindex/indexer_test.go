@@ -5,8 +5,6 @@ package gitindex_test
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -69,59 +67,18 @@ func buildIndexRangeFixture(t *testing.T, commits int) (*gitindex.Indexer, strin
 	return gitindex.NewIndexer(store, repo), head
 }
 
-// repoRoot returns the sawmill repo root for integration tests, or calls
-// t.Skip if we are not inside a git repository.
-func repoRoot(t *testing.T) string {
-	t.Helper()
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := filepath.Join(cwd, "../..")
-	if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
-		t.Skip("not in a git repo")
-	}
-	return root
-}
-
-// openIndexer creates an in-memory store and an Indexer backed by the repo at
-// root. The store is closed via t.Cleanup.
-func openIndexer(t *testing.T, root string) *gitindex.Indexer {
-	t.Helper()
-	s, err := gitindex.OpenMemory()
-	if err != nil {
-		t.Fatalf("OpenMemory: %v", err)
-	}
-	t.Cleanup(func() { s.Close() })
-
-	repo, err := gitrepo.Open(root)
-	if err != nil {
-		t.Fatalf("gitrepo.Open: %v", err)
-	}
-
-	return gitindex.NewIndexer(s, repo)
-}
-
-// TestIndexHead indexes HEAD of the sawmill repo and verifies basic invariants.
+// TestIndexHead indexes a one-commit repository and verifies the commit is
+// recorded. The repository is built in memory. Indexing the sawmill checkout
+// parses every file in HEAD; under -race on a loaded machine that exceeded
+// the package timeout, and a linked worktree used to fail earlier with
+// "reading HEAD: reference not found".
 func TestIndexHead(t *testing.T) {
-	root := repoRoot(t)
-	ix := openIndexer(t, root)
+	ix, headSHA := buildIndexRangeFixture(t, 1)
 
 	if err := ix.IndexHead(); err != nil {
 		t.Fatalf("IndexHead: %v", err)
 	}
 
-	// Resolve HEAD to get its SHA.
-	repo, err := gitrepo.Open(root)
-	if err != nil {
-		t.Fatalf("gitrepo.Open: %v", err)
-	}
-	headSHA, err := repo.Head()
-	if err != nil {
-		t.Fatalf("repo.Head: %v", err)
-	}
-
-	// Commit should be marked as indexed.
 	indexed, err := ix.Store().IsCommitIndexed(headSHA)
 	if err != nil {
 		t.Fatalf("IsCommitIndexed: %v", err)
@@ -130,7 +87,6 @@ func TestIndexHead(t *testing.T) {
 		t.Fatal("expected HEAD commit to be marked indexed")
 	}
 
-	// There should be commit_files registered.
 	files, err := ix.Store().CommitFiles(headSHA)
 	if err != nil {
 		t.Fatalf("CommitFiles: %v", err)
@@ -142,13 +98,11 @@ func TestIndexHead(t *testing.T) {
 
 // TestIndexHeadIdempotent verifies that indexing HEAD twice is a no-op.
 func TestIndexHeadIdempotent(t *testing.T) {
-	root := repoRoot(t)
-	ix := openIndexer(t, root)
+	ix, _ := buildIndexRangeFixture(t, 1)
 
 	if err := ix.IndexHead(); err != nil {
 		t.Fatalf("IndexHead (first): %v", err)
 	}
-	// Second call must not return an error.
 	if err := ix.IndexHead(); err != nil {
 		t.Fatalf("IndexHead (second): %v", err)
 	}
