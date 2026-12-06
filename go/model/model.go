@@ -91,6 +91,9 @@ type CodebaseModel struct {
 	done chan struct{}
 	// stopped is closed when the manager goroutine exits.
 	stopped chan struct{}
+	// closeOnce runs shutdown once. A second Close returns closeErr.
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // LockApply acquires the model-wide apply lock. Callers (MCP apply handlers)
@@ -303,25 +306,29 @@ func LoadEphemeral(root string) (*CodebaseModel, error) {
 }
 
 // Close stops the manager goroutine, the file watcher, LSP clients, the git
-// index, and the store.
+// index, and the store. A second call returns the first result and does not
+// close done again.
 func (m *CodebaseModel) Close() error {
-	if m.done != nil {
-		close(m.done)
-		<-m.stopped // wait for manager to exit
-	}
-	if m.LSP != nil {
-		m.LSP.Close()
-	}
-	if m.Cache != nil {
-		m.Cache.Clear()
-	}
-	if m.w != nil {
-		_ = m.w.Close()
-	}
-	if m.GitIndex != nil {
-		_ = m.GitIndex.Close()
-	}
-	return m.Store.Close()
+	m.closeOnce.Do(func() {
+		if m.done != nil {
+			close(m.done)
+			<-m.stopped // wait for manager to exit
+		}
+		if m.LSP != nil {
+			m.LSP.Close()
+		}
+		if m.Cache != nil {
+			m.Cache.Clear()
+		}
+		if m.w != nil {
+			_ = m.w.Close()
+		}
+		if m.GitIndex != nil {
+			_ = m.GitIndex.Close()
+		}
+		m.closeErr = m.Store.Close()
+	})
+	return m.closeErr
 }
 
 // FileAccessors returns a FileAccessor for each tracked file, optionally

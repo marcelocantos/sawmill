@@ -58,8 +58,8 @@ func TestCharacterisationPool(t *testing.T) {
 }
 
 // TestCharacterisationPoolExtraRelease records a second Release on an idle
-// entry. Today's code decrements refs below zero and arms another timer
-// without stopping the one already running.
+// entry. It is a no-op: refs stay 0 and the idle timer stays the one already
+// armed. 🎯T104 changed this cell from refs -1 and a second timer.
 func TestCharacterisationPoolExtraRelease(t *testing.T) {
 	root := tempRoot(t)
 	p := New()
@@ -75,21 +75,21 @@ func TestCharacterisationPoolExtraRelease(t *testing.T) {
 	}
 
 	p.Release(root)
-	if got, want := p.entries[root].refs, -1; got != want {
-		t.Fatalf("refs after a second Release on an idle entry = %d, want %d", got, want)
+	if got, want := p.entries[root].refs, 0; got != want {
+		t.Errorf("refs after a second Release on an idle entry = %d, want %d", got, want)
 	}
-	extra := p.entries[root].timer
-	if extra == nil || extra == idle {
-		t.Fatal("second Release did not arm a different timer")
+	if p.entries[root].timer != idle {
+		t.Errorf("second Release armed another timer, want the idle timer unchanged")
 	}
-	if !idle.Stop() {
-		t.Fatal("the first idle timer was already stopped, want it still armed")
+	// Stop every timer this cell armed so a later eviction cannot close the
+	// model out from under the explicit Close below.
+	if timer := p.entries[root].timer; timer != nil && !timer.Stop() {
+		t.Errorf("the idle timer was already stopped, want it still armed")
 	}
-	if !extra.Stop() {
-		t.Fatal("the extra timer had already fired or been stopped")
+	if p.entries[root].timer != idle {
+		idle.Stop()
 	}
 
-	// Both timers are stopped, so this is the only Close.
 	if err := m.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}

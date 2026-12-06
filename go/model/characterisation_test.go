@@ -81,12 +81,9 @@ func TestCharacterisationManagerStaleRow(t *testing.T) {
 }
 
 // TestCharacterisationCloseDuringIndexHead records one Close while IndexHead
-// is blocked reading the HEAD blob. Today's Close returns without joining that
-// goroutine.
-//
-// A second Close is not called. model.Close closes the done channel
-// unconditionally, so the second call panics. That cell waits for the
-// idempotent-close candidate.
+// is blocked reading the HEAD blob. That Close returns without joining the
+// goroutine. A second Close returns as well, without closing done again.
+// 🎯T104 added the second-Close cell.
 func TestCharacterisationCloseDuringIndexHead(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("IndexHead is held on a fifo standing in for the HEAD blob")
@@ -167,7 +164,7 @@ func TestCharacterisationCloseDuringIndexHead(t *testing.T) {
 	}
 	// Leave writer open. Closing it unblocks ReadBlob, and IndexHead then uses
 	// the store Close has shut. The goroutine stays blocked until the process
-	// exits. A second Close is still not called.
+	// exits.
 	indexHeadWriters = append(indexHeadWriters, writer)
 
 	done := make(chan error, 1)
@@ -185,6 +182,10 @@ func TestCharacterisationCloseDuringIndexHead(t *testing.T) {
 	const want = "returned"
 	if got != want {
 		t.Fatalf("Close while IndexHead is in flight: %s, want %s", got, want)
+	}
+
+	if err := m.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
 	}
 }
 

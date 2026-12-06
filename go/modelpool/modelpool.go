@@ -60,17 +60,18 @@ func (p *Pool) Get(root string) (*model.CodebaseModel, error) {
 
 // Release decrements the reference count for root. When it reaches zero, an
 // idle timer starts; if no new borrower arrives before it fires, the model
-// is closed and removed from the pool.
+// is closed and removed from the pool. A Release when refs is already zero
+// does not move refs below zero and does not arm another timer.
 func (p *Pool) Release(root string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	e, ok := p.entries[root]
-	if !ok {
+	if !ok || e.refs <= 0 {
 		return
 	}
 	e.refs--
-	if e.refs <= 0 {
+	if e.refs == 0 {
 		e.timer = time.AfterFunc(idleEvictionTimeout, func() {
 			p.mu.Lock()
 			defer p.mu.Unlock()
