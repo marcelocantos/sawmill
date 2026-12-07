@@ -161,7 +161,7 @@ func (h *Handler) handlePromoteConstant(args map[string]any) (string, bool, erro
 		return fmt.Sprintf("Literal %s not found in scope.", literal), false, nil
 	}
 
-	h.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Promoted %s = %s in %d file(s) (%d replacement(s), %d declaration(s) added). Call apply to write.\n\n",

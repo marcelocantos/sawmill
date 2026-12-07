@@ -217,7 +217,7 @@ func TestDeleteFixMissing(t *testing.T) {
 
 func TestFixPersistsAcrossHandlers(t *testing.T) {
 	h1 := testHandler(t, map[string]string{"main.go": "package main\n"})
-	root := h1.model.Root
+	root := h1.phase.model.Root
 
 	if _, isErr, _ := h1.handleTeachFix(map[string]any{
 		"name":             "persist-me",

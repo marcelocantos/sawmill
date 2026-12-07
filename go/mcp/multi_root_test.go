@@ -146,9 +146,9 @@ func TestTransformMultiRootPendingIsolation(t *testing.T) {
 		t.Fatalf("session transform failed: %v / %s", err, text)
 	}
 
-	pendingBefore := h.pending
+	pendingBefore := h.phase.pending
 
-	// Run multi-root — should not touch h.pending.
+	// Run multi-root — should not touch h.phase.pending.
 	rootsJSON, _ := json.Marshal([]string{root2})
 	transformsJSON, _ := json.Marshal([]transformSpec{
 		{
@@ -166,8 +166,8 @@ func TestTransformMultiRootPendingIsolation(t *testing.T) {
 		t.Fatalf("multi-root transform failed: %v", err2)
 	}
 
-	if h.pending != pendingBefore {
-		t.Error("handleTransformMultiRoot must not modify h.pending")
+	if h.phase.pending != pendingBefore {
+		t.Error("handleTransformMultiRoot must not modify h.phase.pending")
 	}
 }
 

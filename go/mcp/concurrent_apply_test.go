@@ -39,10 +39,10 @@ func TestConcurrentSameFileApplyStaysConsistent(t *testing.T) {
 	hA := NewHandlerWithModel(m, nil)
 	hB := NewHandlerWithModel(m, nil)
 
-	hA.pending = &PendingChanges{Changes: []forest.FileChange{
+	hA.phase.pending = &PendingChanges{Changes: []forest.FileChange{
 		{Path: xpath, Original: []byte(original), NewSource: []byte("A-content\n")},
 	}}
-	hB.pending = &PendingChanges{Changes: []forest.FileChange{
+	hB.phase.pending = &PendingChanges{Changes: []forest.FileChange{
 		{Path: xpath, Original: []byte(original), NewSource: []byte("B-content\n")},
 	}}
 

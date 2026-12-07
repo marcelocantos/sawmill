@@ -29,7 +29,7 @@ func teach(t *testing.T, h *Handler, name, left, right, dir string) {
 // readFile reads a file under the handler's project root.
 func readFile(t *testing.T, h *Handler, rel string) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(h.model.Root, rel))
+	b, err := os.ReadFile(filepath.Join(h.phase.model.Root, rel))
 	if err != nil {
 		t.Fatalf("reading %s: %v", rel, err)
 	}
@@ -87,7 +87,7 @@ func TestApplyEquivalenceRoundTrip(t *testing.T) {
 	}
 
 	// re-parse so the model sees the updated source
-	if _, isErr, _ := h.handleParse(map[string]any{"path": h.model.Root}); isErr {
+	if _, isErr, _ := h.handleParse(map[string]any{"path": h.phase.model.Root}); isErr {
 		t.Fatal("re-parse errored")
 	}
 

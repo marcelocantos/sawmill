@@ -52,8 +52,8 @@ func TestRenameFileRejectsTraversalDestination(t *testing.T) {
 		t.Fatalf("expected traversal destination to be rejected, got: %s", text)
 	}
 	// No rename should have been staged.
-	if h.pending != nil && len(h.pending.Renames) != 0 {
-		t.Fatalf("a rename was staged despite rejection: %+v", h.pending.Renames)
+	if h.phase.pending != nil && len(h.phase.pending.Renames) != 0 {
+		t.Fatalf("a rename was staged despite rejection: %+v", h.phase.pending.Renames)
 	}
 	if b, _ := os.ReadFile(victim); string(b) != "IMPORTANT ORIGINAL CONTENT" {
 		t.Fatalf("external victim file was clobbered: %q", b)

@@ -466,7 +466,7 @@ func TestDeleteConvention(t *testing.T) {
 
 	// Delete via the model (no handler for delete_convention).
 	h.mu.Lock()
-	deleted, err := h.model.DeleteConvention("doomed")
+	deleted, err := h.phase.model.DeleteConvention("doomed")
 	h.mu.Unlock()
 	if err != nil {
 		t.Fatalf("DeleteConvention error: %v", err)

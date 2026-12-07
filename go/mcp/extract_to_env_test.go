@@ -137,7 +137,7 @@ func TestExtractToEnvIdempotent(t *testing.T) {
 
 	// Re-parse, run again with the same key. The literal is now gone from
 	// source so we expect "not found in scope".
-	if _, isErr, _ := h.handleParse(map[string]any{"path": h.model.Root}); isErr {
+	if _, isErr, _ := h.handleParse(map[string]any{"path": h.phase.model.Root}); isErr {
 		t.Fatal("re-parse errored")
 	}
 	text, _, _ := h.handleExtractToEnv(map[string]any{
@@ -291,7 +291,7 @@ func TestUnquoteLiteral(t *testing.T) {
 // helper mirroring readFile but returning empty string if the file doesn't exist.
 func readOptional(t *testing.T, h *Handler, rel string) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(h.model.Root, rel))
+	b, err := os.ReadFile(filepath.Join(h.phase.model.Root, rel))
 	if err != nil {
 		return ""
 	}

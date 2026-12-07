@@ -116,7 +116,7 @@ func (h *Handler) handleExtractToEnv(args map[string]any) (string, bool, error) 
 		diffs = append(diffs, rewrite.UnifiedDiff(giChange.Path, giChange.Original, giChange.NewSource))
 	}
 
-	h.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Extracted %s → env var %s in %d file(s) (%d replacement(s)). Call apply to write.\n\n",

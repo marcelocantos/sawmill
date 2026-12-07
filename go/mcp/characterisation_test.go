@@ -132,17 +132,17 @@ func TestCharacterisationUndoIndex(t *testing.T) {
 // wantPending and wantBackups are true when the pointer is non-nil.
 func assertShape(t *testing.T, when string, h *Handler, wantPending, wantBackups bool) {
 	t.Helper()
-	if got := h.pending != nil; got != wantPending {
+	if got := h.phase.pending != nil; got != wantPending {
 		t.Fatalf("%s: pending set = %v, want %v", when, got, wantPending)
 	}
-	if got := h.lastBackups != nil; got != wantBackups {
+	if got := h.phase.lastBackups != nil; got != wantBackups {
 		t.Fatalf("%s: lastBackups set = %v, want %v", when, got, wantBackups)
 	}
 }
 
 func indexedSource(t *testing.T, h *Handler, path string) string {
 	t.Helper()
-	accessors, err := h.model.FileAccessors("")
+	accessors, err := h.phase.model.FileAccessors("")
 	if err != nil {
 		t.Fatalf("FileAccessors: %v", err)
 	}
