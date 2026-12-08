@@ -275,23 +275,15 @@ func LoadEphemeral(root string) (*CodebaseModel, error) {
 			stored = nil
 		}
 		ext := strings.TrimPrefix(filepath.Ext(file.Path), ".")
-		// Ephemeral models still need files rows so the symbols FK is satisfied.
-		// Use a zero mtime + empty hash; nothing depends on either for the
-		// in-memory case.
-		if err := s.UpsertFile(file.Path, ext, time.Time{}, "", stored, fileScope.String()); err != nil {
-			s.Close()
-			return nil, fmt.Errorf("upserting file %s: %w", file.Path, err)
-		}
+		// Zero mtime and an empty hash: ephemeral models are not reloaded,
+		// and the file row still has to exist in the same transaction as the
+		// symbols so the symbols FK is satisfied.
 		symbols := index.ExtractSymbolsFromPartsMode(file.OriginalSource, file.Tree, file.Adapter, file.Path, mode)
 		records := symbolsToRecords(symbols, file.Path, file.OriginalSource)
-		if err := s.UpdateSymbols(file.Path, records); err != nil {
+		edges := index.ExtractEdgesFromParts(file.OriginalSource, file.Tree, file.Adapter, mode)
+		if err := s.IndexFile(file.Path, ext, time.Time{}, "", stored, fileScope.String(), records, edgesToRecords(edges)); err != nil {
 			s.Close()
 			return nil, fmt.Errorf("indexing %s: %w", file.Path, err)
-		}
-		edges := index.ExtractEdgesFromParts(file.OriginalSource, file.Tree, file.Adapter, mode)
-		if err := s.UpdateRefs(file.Path, edgesToRecords(edges)); err != nil {
-			s.Close()
-			return nil, fmt.Errorf("indexing refs %s: %w", file.Path, err)
 		}
 	}
 
@@ -676,9 +668,7 @@ func (m *CodebaseModel) parseAndIndexFile(path string) {
 	records := symbolsToRecords(symbols, path, source)
 	edges := index.ExtractEdgesFromParts(source, tree, adapter, mode)
 
-	_ = m.Store.UpsertFile(path, ext, mtime, contentHash, stored, fileScope.String())
-	_ = m.Store.UpdateSymbols(path, records)
-	_ = m.Store.UpdateRefs(path, edgesToRecords(edges))
+	_ = m.Store.IndexFile(path, ext, mtime, contentHash, stored, fileScope.String(), records, edgesToRecords(edges))
 	_ = m.Store.RecomputeImportance()
 	if m.Embedder != nil {
 		if _, err := embedFiltered(context.Background(), m.Store, m.Embedder, path); err != nil {
@@ -770,9 +760,7 @@ func incrementalParse(root string, s *store.Store, classifier *scope.Classifier)
 		tree.Close()
 
 		records := symbolsToRecords(symbols, path, source)
-		_ = s.UpsertFile(path, ext, mtime, contentHash, stored, fileScope.String())
-		_ = s.UpdateSymbols(path, records)
-		_ = s.UpdateRefs(path, edgesToRecords(edges))
+		_ = s.IndexFile(path, ext, mtime, contentHash, stored, fileScope.String(), records, edgesToRecords(edges))
 
 		return nil
 	})

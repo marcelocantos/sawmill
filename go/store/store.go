@@ -95,6 +95,17 @@ type Convention struct {
 // Store is a SQLite-backed persistence layer for codebase metadata.
 type Store struct {
 	db *sql.DB
+	// abortAfterFile is a test seam. IndexFile calls it after the file row
+	// is written and before symbols. A non-nil error rolls that transaction
+	// back. Production leaves it nil.
+	abortAfterFile func() error
+}
+
+// sqlExec is the subset of *sql.DB and *sql.Tx that the file index writes use.
+type sqlExec interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	Prepare(query string) (*sql.Stmt, error)
 }
 
 // Open opens or creates the store at the given path.
@@ -400,11 +411,15 @@ func (s *Store) CheckFile(path string, mtime time.Time) (string, error) {
 // scope, callers should pass nil source — it will be re-read from disk via
 // the FileAccessor on demand.
 func (s *Store) UpsertFile(path, language string, mtime time.Time, contentHash string, source []byte, scope string) error {
+	return upsertFile(s.db, path, language, mtime, contentHash, source, scope)
+}
+
+func upsertFile(ex sqlExec, path, language string, mtime time.Time, contentHash string, source []byte, scope string) error {
 	if scope == "" {
 		scope = "owned"
 	}
 	secs, nanos := splitMtime(mtime)
-	_, err := s.db.Exec(
+	_, err := ex.Exec(
 		`INSERT INTO files (path, language, mtime_secs, mtime_nanos, content_hash, source, scope)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(path) DO UPDATE SET
@@ -420,6 +435,39 @@ func (s *Store) UpsertFile(path, language string, mtime time.Time, contentHash s
 		return fmt.Errorf("upserting file %s: %w", path, err)
 	}
 	return nil
+}
+
+// TestingAbortAfterFile installs a hook for tests. IndexFile calls it after
+// the file row is written and before symbols; a non-nil error rolls the
+// file transaction back. Pass nil to clear the hook.
+func (s *Store) TestingAbortAfterFile(fn func() error) {
+	s.abortAfterFile = fn
+}
+
+// IndexFile writes the file row, its symbols, the FTS rows, and its refs in
+// one transaction. A crash before commit leaves none of them.
+func (s *Store) IndexFile(path, language string, mtime time.Time, contentHash string, source []byte, scope string, symbols []SymbolRecord, edges []EdgeRecord) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("beginning file index: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	if err := upsertFile(tx, path, language, mtime, contentHash, source, scope); err != nil {
+		return err
+	}
+	if s.abortAfterFile != nil {
+		if err := s.abortAfterFile(); err != nil {
+			return err
+		}
+	}
+	if err := writeSymbols(tx, path, symbols); err != nil {
+		return err
+	}
+	if err := writeRefs(tx, path, edges); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // FileScope returns the stored scope for a file ("owned", "library", or
@@ -567,20 +615,26 @@ func (s *Store) UpdateSymbols(filePath string, symbols []SymbolRecord) error {
 		return fmt.Errorf("beginning transaction: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck
+	if err := writeSymbols(tx, filePath, symbols); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func writeSymbols(ex sqlExec, filePath string, symbols []SymbolRecord) error {
 	// Delete FTS rows for this file's symbols BEFORE the symbols themselves —
 	// the symbols.id values are needed to identify the matching FTS rowids.
-	if _, err := tx.Exec(
+	if _, err := ex.Exec(
 		`DELETE FROM symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE file_path = ?)`,
 		filePath,
 	); err != nil {
 		return fmt.Errorf("clearing FTS for %s: %w", filePath, err)
 	}
-	if _, err := tx.Exec("DELETE FROM symbols WHERE file_path = ?", filePath); err != nil {
+	if _, err := ex.Exec("DELETE FROM symbols WHERE file_path = ?", filePath); err != nil {
 		return fmt.Errorf("clearing symbols for %s: %w", filePath, err)
 	}
 
-	insertSym, err := tx.Prepare(
+	insertSym, err := ex.Prepare(
 		`INSERT INTO symbols
 		 (name, kind, file_path, start_line, start_col, end_line, end_col, start_byte, end_byte, evidence)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -590,7 +644,7 @@ func (s *Store) UpdateSymbols(filePath string, symbols []SymbolRecord) error {
 	}
 	defer insertSym.Close()
 
-	insertFTS, err := tx.Prepare(
+	insertFTS, err := ex.Prepare(
 		`INSERT INTO symbols_fts (rowid, name, signature, doc, kind, file_path)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
 	)
@@ -623,8 +677,7 @@ func (s *Store) UpdateSymbols(filePath string, symbols []SymbolRecord) error {
 			return fmt.Errorf("inserting FTS row for %q in %s: %w", sym.Name, filePath, err)
 		}
 	}
-
-	return tx.Commit()
+	return nil
 }
 
 // UpdateRefs clears and re-inserts the outgoing references for filePath.
@@ -637,13 +690,19 @@ func (s *Store) UpdateRefs(filePath string, edges []EdgeRecord) error {
 		return fmt.Errorf("beginning ref transaction: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck
+	if err := writeRefs(tx, filePath, edges); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
-	if _, err := tx.Exec(`DELETE FROM symbol_refs WHERE src_file_path = ?`, filePath); err != nil {
+func writeRefs(ex sqlExec, filePath string, edges []EdgeRecord) error {
+	if _, err := ex.Exec(`DELETE FROM symbol_refs WHERE src_file_path = ?`, filePath); err != nil {
 		return fmt.Errorf("clearing refs for %s: %w", filePath, err)
 	}
 
 	if len(edges) == 0 {
-		return tx.Commit()
+		return nil
 	}
 
 	// Load enclosing-candidate symbols once per file. Sorted by extent ASC so
@@ -653,7 +712,7 @@ func (s *Store) UpdateRefs(filePath string, edges []EdgeRecord) error {
 		startByte int
 		endByte   int
 	}
-	rows, err := tx.Query(
+	rows, err := ex.Query(
 		`SELECT id, start_byte, end_byte
 		   FROM symbols
 		  WHERE file_path = ? AND kind IN ('function','method')
@@ -674,7 +733,7 @@ func (s *Store) UpdateRefs(filePath string, edges []EdgeRecord) error {
 	}
 	rows.Close()
 
-	stmt, err := tx.Prepare(`INSERT INTO symbol_refs
+	stmt, err := ex.Prepare(`INSERT INTO symbol_refs
 		(src_symbol_id, src_file_path, dst_name, kind, start_byte, end_byte, start_line, start_col)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
@@ -697,8 +756,7 @@ func (s *Store) UpdateRefs(filePath string, edges []EdgeRecord) error {
 			return fmt.Errorf("inserting ref (%s -> %s) for %s: %w", e.Kind, e.DstName, filePath, err)
 		}
 	}
-
-	return tx.Commit()
+	return nil
 }
 
 // ExpandForward returns the edges leaving any symbol that matches the given
