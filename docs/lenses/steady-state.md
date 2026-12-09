@@ -2,7 +2,7 @@
 
 Date: 2026-12-09. Lens: steady-state, version 1.
 Product kind: long-running local daemon (HTTP MCP server, one process, launchd). Applies: yes.
-Mode: record only. No product code changed. Targets below are not filed.
+Mode: record only. No product code changed. Targets below are filed as design; see Filed. The 10-minute soak is not a mechanical gate.
 
 ## What was measured
 
@@ -10,14 +10,14 @@ The question is what this process costs while nothing is happening, and whether 
 
 Two processes, both the pinned binary:
 
-- **Typical.** The installed daemon, left as it was. pid 8093, `sawmill serve --addr 127.0.0.1:8765`, parent launchd. Nothing was signalled, restarted, or attached to it.
-- **Idle with a project bound.** A second copy of that same binary, on `127.0.0.1:18765` with `--debug-addr 127.0.0.1:18766`, `HOME` set to a directory under this worktree's `.lens/home`. It parsed a 40-file fixture that the sample did not touch again. The client connection was closed after `parse`. This is the side-by-side the tree already documents (tree builds stay off the shared port). The copy was stopped at the end of the sample. It never opened `~/.sawmill`.
+- **Installed, no project.** The installed daemon, left as it was. pid 8093, `sawmill serve --addr 127.0.0.1:8765`, parent launchd. Nothing was signalled, restarted, or attached to it. It had no project loaded: the goroutine profile had no `watcher.run`, no `runManager`, no `IndexHead`, and no `store.db` was open. Its CPU and footprint are an unbound process. They are not typical load.
+- **Idle with a project bound.** A second copy of that same binary, on `127.0.0.1:18765` with `--debug-addr 127.0.0.1:18766`, `HOME` set to a directory under this worktree's `.lens/home`. It parsed a 40-file fixture that the sample did not touch again. The client connection was closed after `parse`. This is the side-by-side the tree already documents (tree builds stay off the shared port). The copy was stopped at the end of the sample. It never opened `~/.sawmill`. This is the idle-with-a-project measurement.
 
 Disk bytes of a reindex were not remeasured. The 2026-12-08 write-path pass already did that: on a 1,000-file corpus, `RecomputeImportance` was 92.0% / 91.7% / 92.5% of one file's reindex issued bytes ([docs/lenses/write-path.md](docs/lenses/write-path.md)). This pass asks whether that path runs when nothing changes.
 
 ## Binary
 
-Pinned binary `/Users/marcelo/.local/libexec/pinned/sawmill/bin/sawmill`, `sawmill version` prints `sawmill 0.20.0`. `go version -m` reports go1.26.1, `-ldflags` with `-X main.version=0.20.0`, `vcs.revision=62fced073ce85afc758c7b0044735d08c8e52217`, `vcs.time=2026-08-31T05:23:40Z`, `vcs.modified=true`. That revision is the tag `v0.20.0` and `origin/master` (`Confine the watcher, bound the descriptor budget`). The file's mtime is 28 Nov 2026. This worktree's `master` and `HEAD` are `165efdfba6ba48f7e12f15dfef9236781dd0ce63` (2026-12-09, 14 commits later). The running binary is a dirty build of `v0.20.0`, not current `master`. It was measured anyway. No tree build was made. `Makefile` already exports `GOWORK=off`.
+Pinned binary `/Users/marcelo/.local/libexec/pinned/sawmill/bin/sawmill`, `sawmill version` prints `sawmill 0.20.0`. `go version -m` reports go1.26.1, `-ldflags` with `-X main.version=0.20.0`, `vcs.revision=62fced073ce85afc758c7b0044735d08c8e52217`, `vcs.time=2026-08-31T05:23:40Z`, `vcs.modified=true`. That revision is the tag `v0.20.0` and `origin/master` (`Confine the watcher, bound the descriptor budget`). The file's mtime is 28 Nov 2026. The product commit under this record is `165efdfba6ba48f7e12f15dfef9236781dd0ce63` (2026-12-09, 14 commits after that tag). The running binary is a dirty build of `v0.20.0`, not that commit. It was measured anyway. No tree build was made. `Makefile` already exports `GOWORK=off`.
 
 The process environment from launchd has `HOME=/Users/marcelo` and no `SAWMILL_SUMMARISE` or `SAWMILL_EMBED_MODEL`. The side process had those unset as well, and its `HOME` was the temporary one.
 
@@ -29,7 +29,9 @@ The lens asks for three idle runs and a 4-hour slope. This pass followed the bri
 
 Loadmon is `GET http://127.0.0.1:18746`. Workload key `svc:sawmill`. A process minute is stored only when that minute was notable (100 ms of CPU, 1 MiB of disk or network, or at least 64 MiB of memory that moved 10%). This process is under all three, so `series?from=<process start>` returned 0 rows at step 60. The 5-second series is the last hour, kept in memory.
 
-## Baseline — installed daemon (typical)
+## Baseline — installed daemon, no project loaded
+
+The installed daemon was measured unbound. No project was loaded, so the 0.618 CPU-seconds per hour and the flat 22 MB footprint below are not typical load. The bound copy, in the next section, is the idle-with-a-project number (0.077 CPU-seconds per hour, blocked in `kevent`, store unchanged).
 
 Up since the log line `2026/12/09 05:57:56` (`sawmill HTTP MCP server listening`). At the last sample, `ps` etime `12:48:35`, CPU time `0:04.41` (4.41 s). Lifetime rate: 4.41 / 46115 s = 0.344 CPU-seconds per hour, startup included.
 
@@ -128,7 +130,9 @@ Before any change that touches the daemon's idle path, a soak starts the release
 
 The 0.05 s ceiling is above a 10-minute slice of the observed tick pattern (at most two 0.01 s steps in any 10 minutes of this run) and above the 0.013 s a flat 0.077/hour rate would accumulate. idlew's ceiling is the measured value. At this counter's resolution that catches a wakeup about once a second or faster, which is the failure worth locking; the 2-minute sweep stays under it. Footprint's tool reports whole megabytes. The plateau did not flicker.
 
-`make test` is `cd go && go test ./... -count=1 -race` (`Makefile`), and the pre-push hook runs it. A 10-minute soak does not belong in that command. The repository has no slower gate. The soak is a tagged test, or a cv job, run when the idle path changes. The same split is already how the write-path record keeps its 1,000-file harness out of `make test`. The 4-hour slope the lens describes stays a separate cv job. This pass did not run it. Loadmon will not grow that slope on its own while the process stays under the notable-minute rule.
+`make test` is `cd go && go test ./... -count=1 -race` (`Makefile`), and `scripts/hooks/pre-push` runs it. Putting this soak in that command adds 10 minutes of wall clock to every push. What those 10 minutes lock is 0.05 CPU-seconds, an idlew that was already 0, a footprint that did not move, and a store that did not change. That is more gate time than the ceiling protects, and the repository has no slower gate. A tagged test or a cv job spends the same 10 minutes, and the soak's own startup (0.03 s already on the clock before the idle window) is the same order as the idle CPU it would notice. This ratchet is filed as a design target for the owner, not as a mechanical gate. The 4-hour slope the lens describes stays a separate cv job. This pass did not run it. Loadmon will not grow that slope on its own while the process stays under the notable-minute rule.
+
+One window, not ten runs. CPU steps moved (0.00 or 0.01 s). Footprint after the first 3 minutes, and the store's size and mtime, did not move. A mechanical tolerance needs ten runs including some under load, or a quantity that does not move with load, and this soak is one run whose CPU figure did move.
 
 Depends on nothing. The descriptor target below depends on it.
 
@@ -160,9 +164,22 @@ No mechanical candidate. The 2-minute sweep reads a counter the kernel does not 
 
 ## Targets to file
 
-Not filed. This pass was told to record them and stop.
+Filed. See Filed below. The soak is design, not a mechanical gate: 10 minutes of gate time protects 0.05 CPU-seconds and a store that did not change. The descriptor target depends on it. Both need an owner decision before anyone implements them.
 
 | Order | Class | Desired state |
 |---|---|---|
-| Ratchet | mechanical | The 10-minute soak above, outside `make test`, ceilings from this window. |
+| Ratchet | design | The 10-minute soak above, outside `make test`. Owner decision: 10 minutes of gate time protects 0.05 CPU-seconds and a store that did not change. |
 | 1 | design | An idle bound project does not hold a descriptor per source file. Owner decision. The measured count on this fixture is 43 fixture-path `lsof` lines, held for 32 minutes with no kevent and no store write. |
+
+## Filed
+
+Filed targets: 🎯T110 (design, 10-minute soak, outside `make test`), 🎯T111 (design, one descriptor per watched file, depends on 🎯T110).
+
+2026-12-09, via bullseye, on this branch. The descriptor target depends on the soak.
+
+| Record | Target | Label |
+|---|---|---|
+| Ratchet | 🎯T110 | design; 10-minute soak stays out of `make test` |
+| Candidate 1 | 🎯T111 | design |
+
+No existing target already covered this idle window, so neither was folded into an older id. Left in place, and named from the new targets: 🎯T58 (descriptor budget, containment, chmod filter, library trees), 🎯T96 (the darwin per-file descriptor curve and the debounce sleeps; a decision that drops one descriptor per owned file updates 🎯T96 in that same change), 🎯T28 (30-second SSE heartbeat), 🎯T105 (write-path byte ratchet). The installed daemon's 0.618 CPU-seconds per hour and 22 MB footprint stay out of both targets: that process was measured unbound.
