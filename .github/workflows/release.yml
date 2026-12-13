@@ -33,6 +33,11 @@ jobs:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
 
+      # The Go verbs answer from gopls, and the T117 e2e suite fails rather
+      # than skips without it in CI (same pin as go.yml).
+      - name: Install gopls
+        run: go install golang.org/x/tools/gopls@v0.21.1 && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
       - name: Run tests
         run: go test ./... -count=1
 
