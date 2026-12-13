@@ -20,7 +20,7 @@ func TestDefaultSurfaceIsCore(t *testing.T) {
 	if len(tools) != len(CoreTools) {
 		t.Fatalf("default surface has %d tools, want the %d core tools", len(tools), len(CoreTools))
 	}
-	if len(CoreTools) > 11 {
+	if len(CoreTools) > 13 {
 		t.Errorf("core set has %d tools; keep it at about 10", len(CoreTools))
 	}
 	for _, name := range CoreTools {

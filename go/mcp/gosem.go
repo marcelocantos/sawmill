@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	tree_sitter "github.com/marcelocantos/sawmill/tscompat"
@@ -38,6 +39,8 @@ type goDecl struct {
 	File     string // absolute path
 	Line     int    // 1-based line of the name identifier
 	Col      int    // 1-based byte column of the name identifier
+	// InInterface marks a method declared in an interface type.
+	InInterface bool
 }
 
 // Qualified returns the name as an agent would write it: pkg.Name, or
@@ -189,6 +192,7 @@ func goDeclsInFile(path string, source []byte, tree *tree_sitter.Tree) []goDecl 
 				e := t.NamedChild(i)
 				if e != nil && (e.Kind() == "method_elem" || e.Kind() == "method_spec") {
 					add(e.ChildByFieldName("name"), "method", typeName)
+					out[len(out)-1].InInterface = true
 				}
 			}
 		}
@@ -253,11 +257,13 @@ func goReceiverType(recv *tree_sitter.Node, source []byte) string {
 	}
 	s := string(source[recv.StartByte():recv.EndByte()])
 	s = strings.Trim(s, "()")
-	if i := strings.LastIndexAny(s, " \t*"); i >= 0 {
-		s = s[i+1:]
-	}
+	// Drop type arguments first: "l *Map[K, V]" has spaces inside them.
 	if i := strings.IndexByte(s, '['); i >= 0 {
 		s = s[:i]
+	}
+	s = strings.TrimSpace(s)
+	if i := strings.LastIndexAny(s, " \t*"); i >= 0 {
+		s = s[i+1:]
 	}
 	return strings.TrimSpace(s)
 }
@@ -348,35 +354,56 @@ func goReferences(m *model.CodebaseModel, d goDecl) ([]lspclient.Location, error
 	return out, nil
 }
 
-// goRenameChanges asks gopls to rename the identifier at file:line:col and
-// returns the resulting file changes.
-func goRenameChanges(m *model.CodebaseModel, file string, line, col int, to string) ([]forest.FileChange, error) {
+// The edit invariant. Every Go edit is computed from some other view of the
+// code: an anchor the agent typed, a parameter position, gopls's answer, the
+// session's root. When that view and the bytes being edited disagree, the
+// verb refuses instead of guessing. Concretely:
+//   - an anchor must sit on an occurrence of the name being renamed;
+//   - every range gopls asks to replace must hold the old name, in the bytes
+//     gopls computed against (lspclient refuses a file that changed since);
+//   - every reference must still be the name at the reported position;
+//   - a parameter position must fall between parameters, not inside a
+//     grouped declaration;
+//   - bind and dispatch run as one step, so the root cannot move between them.
+
+// expectIdent checks that src holds name at byte offset off as a whole
+// identifier.
+func expectIdent(src []byte, off uint, name string) bool {
+	end := off + uint(len(name))
+	if end > uint(len(src)) || string(src[off:end]) != name {
+		return false
+	}
+	isIdent := func(b byte) bool {
+		return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0x80
+	}
+	return (off == 0 || !isIdent(src[off-1])) && (end == uint(len(src)) || !isIdent(src[end]))
+}
+
+// goRenameChanges asks gopls to rename the identifier oldName at
+// file:line:col and returns the resulting file changes.
+func goRenameChanges(m *model.CodebaseModel, file string, line, col int, oldName, to string) ([]forest.FileChange, error) {
 	c, err := goplsFor(m, file)
 	if err != nil {
 		return nil, err
 	}
-	edits, err := c.Rename(context.Background(), file, uint32(line), uint32(col), to)
+	res, err := c.Rename(context.Background(), file, uint32(line), uint32(col), to)
 	if err != nil {
 		return nil, fmt.Errorf("gopls rename: %w", err)
 	}
-	return applyTextEdits(edits)
-}
-
-// applyTextEdits turns per-file byte edits into file changes, in path order.
-func applyTextEdits(edits map[string][]lspclient.TextEdit) ([]forest.FileChange, error) {
-	paths := make([]string, 0, len(edits))
-	for p := range edits {
+	paths := make([]string, 0, len(res.Edits))
+	for p := range res.Edits {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
 	var changes []forest.FileChange
 	for _, p := range paths {
-		src, err := os.ReadFile(p)
-		if err != nil {
-			return nil, fmt.Errorf("reading %s: %w", p, err)
-		}
+		src := res.Sources[p]
 		var rs []rewrite.Edit
-		for _, e := range edits[p] {
+		for _, e := range res.Edits[p] {
+			if e.End-e.Start != uint(len(oldName)) || !expectIdent(src, e.Start, oldName) {
+				l, cc := lineColForOffset(src, e.Start)
+				return nil, fmt.Errorf("gopls asked to replace text other than %q at %s:%d:%d; nothing renamed", oldName, relPath(m.Root, p), l, cc)
+			}
 			rs = append(rs, rewrite.Edit{Start: e.Start, End: e.End, Replacement: e.NewText})
 		}
 		newSrc := rewrite.ApplyEdits(src, rs)
@@ -397,12 +424,119 @@ func goNodeAt(tree *tree_sitter.Tree, source []byte, line, col int) *tree_sitter
 	return tree.RootNode().DescendantForByteRange(off, off+1)
 }
 
+// goParamSlot is one logical parameter: a name in a parameter declaration,
+// or a whole unnamed declaration.
+type goParamSlot struct {
+	decl        *tree_sitter.Node
+	firstInDecl bool
+}
+
+// goParamSlots lists the logical parameters of a Go parameter list:
+// `(a, b int, c string)` has three, the first two sharing one declaration.
+// named is false when the list uses unnamed parameters, which cannot be
+// mixed with a named one.
+func goParamSlots(params *tree_sitter.Node) (slots []goParamSlot, named bool, variadic bool) {
+	named = true
+	for i := uint(0); i < params.NamedChildCount(); i++ {
+		p := params.NamedChild(i)
+		if p == nil {
+			continue
+		}
+		switch p.Kind() {
+		case "parameter_declaration", "variadic_parameter_declaration":
+		default:
+			continue // comments
+		}
+		if p.Kind() == "variadic_parameter_declaration" {
+			variadic = true
+		}
+		names := 0
+		for j := uint(0); j < p.NamedChildCount(); j++ {
+			if c := p.NamedChild(j); c != nil && c.Kind() == "identifier" {
+				names++
+			}
+		}
+		if names == 0 {
+			named = false
+			names = 1
+		}
+		for k := 0; k < names; k++ {
+			slots = append(slots, goParamSlot{decl: p, firstInDecl: k == 0})
+		}
+	}
+	return slots, named, variadic
+}
+
+// goSlotIndex turns a position argument into a 0-based logical index in a
+// list of n items: "" or "last" is n, "first" is 0, "k" is k-1 (clamped to n).
+func goSlotIndex(position string, n int) (int, error) {
+	switch position {
+	case "", "last":
+		return n, nil
+	case "first":
+		return 0, nil
+	}
+	k, err := strconv.Atoi(position)
+	if err != nil || k < 1 {
+		return 0, fmt.Errorf("invalid position %q: must be first, last, or a positive integer", position)
+	}
+	if k-1 > n {
+		return n, nil
+	}
+	return k - 1, nil
+}
+
+// goListInsert returns the edit inserting text before item idx of a
+// parenthesised list whose items are given (idx == len(items) appends).
+func goListInsert(src []byte, list *tree_sitter.Node, items []*tree_sitter.Node, idx int, text string) rewrite.Edit {
+	if idx < len(items) {
+		at := items[idx].StartByte()
+		return rewrite.Edit{Start: at, End: at, Replacement: text + ", "}
+	}
+	// Append: before ')' or after a trailing comma.
+	closeParen := list.EndByte() - 1
+	for closeParen > list.StartByte() && src[closeParen] != ')' {
+		closeParen--
+	}
+	i := closeParen
+	for i > list.StartByte()+1 && strings.ContainsRune(" \t\r\n", rune(src[i-1])) {
+		i--
+	}
+	if src[i-1] == ',' {
+		return rewrite.Edit{Start: i, End: i, Replacement: " " + text + ","}
+	}
+	if len(items) == 0 {
+		return rewrite.Edit{Start: closeParen, End: closeParen, Replacement: text}
+	}
+	return rewrite.Edit{Start: closeParen, End: closeParen, Replacement: ", " + text}
+}
+
 // goAddParameterChanges adds a parameter to the Go function or method d and
 // passes arg at every call site gopls reports. References that are not calls
-// (a function value, a method expression) cannot take an argument; they are
+// (a function value, a method value) cannot take an argument; they are
 // returned so the caller can name them instead of leaving them silently
 // broken.
 func goAddParameterChanges(m *model.CodebaseModel, d goDecl, paramName, paramType, arg, position string) (changes []forest.FileChange, calls int, notCalls []string, err error) {
+	if d.InInterface {
+		return nil, 0, nil, fmt.Errorf("%s is an interface method; changing it means changing every implementation, which add_parameter does not do. Change the interface and its implementations by hand, or use rename", d.Qualified())
+	}
+	c, err := goplsFor(m, d.File)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	if d.Kind == "method" {
+		impls, err := c.Implementation(context.Background(), d.File, uint32(d.Line), uint32(d.Col))
+		if err != nil {
+			return nil, 0, nil, fmt.Errorf("gopls implementation: %w", err)
+		}
+		if len(impls) > 0 {
+			var where []string
+			for _, l := range impls {
+				where = append(where, fmt.Sprintf("%s:%d", relPath(m.Root, l.File), l.Line))
+			}
+			return nil, 0, nil, fmt.Errorf("%s satisfies an interface method (%s); a new parameter would break that. Nothing changed", d.Qualified(), strings.Join(where, ", "))
+		}
+	}
 	refs, err := goReferences(m, d)
 	if err != nil {
 		return nil, 0, nil, err
@@ -419,7 +553,7 @@ func goAddParameterChanges(m *model.CodebaseModel, d goDecl, paramName, paramTyp
 		if f, ok := files[path]; ok {
 			return f, nil
 		}
-		src, err := os.ReadFile(path)
+		src, err := c.ReadUnchanged(path)
 		if err != nil {
 			return nil, err
 		}
@@ -442,6 +576,9 @@ func goAddParameterChanges(m *model.CodebaseModel, d goDecl, paramName, paramTyp
 	if err != nil {
 		return nil, 0, nil, err
 	}
+	if off, ok := byteOffsetForLineCol(df.src, d.Line, d.Col); !ok || !expectIdent(df.src, off, d.Name) {
+		return nil, 0, nil, fmt.Errorf("%s is no longer at %s:%d:%d; retry", d.Qualified(), relPath(m.Root, d.File), d.Line, d.Col)
+	}
 	nameNode := goNodeAt(df.tree, df.src, d.Line, d.Col)
 	var fn *tree_sitter.Node
 	for n := nameNode; n != nil; n = n.Parent() {
@@ -457,17 +594,33 @@ func goAddParameterChanges(m *model.CodebaseModel, d goDecl, paramName, paramTyp
 	if params == nil {
 		return nil, 0, nil, fmt.Errorf("%s has no parameter list", d.Qualified())
 	}
-	for i := uint(0); i < params.NamedChildCount(); i++ {
-		if p := params.NamedChild(i); p != nil && p.Kind() == "variadic_parameter_declaration" && position != "first" && position != "1" {
-			return nil, 0, nil, fmt.Errorf("%s ends in a variadic parameter; a parameter can only be added before it (position=\"first\" or a number)", d.Qualified())
-		}
+	slots, named, variadic := goParamSlots(params)
+	if !named {
+		return nil, 0, nil, fmt.Errorf("%s has unnamed parameters; Go cannot mix named and unnamed ones, so a named parameter cannot be added", d.Qualified())
 	}
-	paramText := paramName + " " + paramType
-	off, prefix, suffix, err := resolveParamPosition(df.src, params, paramText, position)
+	idx, err := goSlotIndex(position, len(slots))
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	df.edits = append(df.edits, rewrite.Edit{Start: off, End: off, Replacement: prefix + paramText + suffix})
+	if variadic && idx == len(slots) {
+		return nil, 0, nil, fmt.Errorf("%s ends in a variadic parameter; a parameter can only be added before it (position=\"first\" or a number)", d.Qualified())
+	}
+	if idx < len(slots) && !slots[idx].firstInDecl {
+		return nil, 0, nil, fmt.Errorf("position %s falls inside the grouped declaration %q of %s; inserting there would change its neighbours' types. Pick a position at a declaration boundary", position, string(df.src[slots[idx].decl.StartByte():slots[idx].decl.EndByte()]), d.Qualified())
+	}
+	var declItems []*tree_sitter.Node
+	for _, sl := range slots {
+		if sl.firstInDecl {
+			declItems = append(declItems, sl.decl)
+		}
+	}
+	declIdx := 0
+	for i := 0; i < idx; i++ {
+		if slots[i].firstInDecl {
+			declIdx++
+		}
+	}
+	df.edits = append(df.edits, goListInsert(df.src, params, declItems, declIdx, paramName+" "+paramType))
 
 	// Call sites.
 	for _, r := range refs {
@@ -475,10 +628,25 @@ func goAddParameterChanges(m *model.CodebaseModel, d goDecl, paramName, paramTyp
 		if err != nil {
 			return nil, 0, nil, err
 		}
+		site := fmt.Sprintf("%s:%d:%d", relPath(m.Root, r.File), r.Line, r.Column)
+		if off, ok := byteOffsetForLineCol(f.src, int(r.Line), int(r.Column)); !ok || !expectIdent(f.src, off, d.Name) {
+			return nil, 0, nil, fmt.Errorf("gopls reported %s at %s, but the file holds something else there; nothing changed", d.Name, site)
+		}
 		id := goNodeAt(f.tree, f.src, int(r.Line), int(r.Column))
 		callee := id
+		methodExpr := false
 		if callee != nil && callee.Parent() != nil && callee.Parent().Kind() == "selector_expression" {
 			callee = callee.Parent()
+			// A method expression, T.M(recv, args) or (*T).M(recv, args),
+			// passes the receiver as its first argument.
+			if d.Kind == "method" {
+				if operand := callee.ChildByFieldName("operand"); operand != nil {
+					op := strings.NewReplacer("(", "", ")", "", "*", "", " ", "").Replace(string(f.src[operand.StartByte():operand.EndByte()]))
+					if op == d.Receiver || strings.HasSuffix(op, "."+d.Receiver) {
+						methodExpr = true
+					}
+				}
+			}
 		}
 		var call *tree_sitter.Node
 		if callee != nil && callee.Parent() != nil && callee.Parent().Kind() == "call_expression" {
@@ -488,19 +656,42 @@ func goAddParameterChanges(m *model.CodebaseModel, d goDecl, paramName, paramTyp
 			}
 		}
 		if call == nil {
-			notCalls = append(notCalls, fmt.Sprintf("%s:%d:%d", relPath(m.Root, r.File), r.Line, r.Column))
+			notCalls = append(notCalls, site)
 			continue
 		}
 		args := call.ChildByFieldName("arguments")
 		if args == nil {
-			notCalls = append(notCalls, fmt.Sprintf("%s:%d:%d", relPath(m.Root, r.File), r.Line, r.Column))
+			notCalls = append(notCalls, site)
 			continue
 		}
-		aoff, apre, asuf, err := resolveParamPosition(f.src, args, arg, position)
-		if err != nil {
-			return nil, 0, nil, err
+		var items []*tree_sitter.Node
+		spread := false
+		for i := uint(0); i < args.NamedChildCount(); i++ {
+			a := args.NamedChild(i)
+			if a == nil || a.Kind() == "comment" {
+				continue
+			}
+			if a.Kind() == "variadic_argument" {
+				spread = true
+			}
+			items = append(items, a)
 		}
-		f.edits = append(f.edits, rewrite.Edit{Start: aoff, End: aoff, Replacement: apre + arg + asuf})
+		want := len(slots)
+		ai := idx
+		if methodExpr {
+			want++
+			ai++
+		}
+		mismatch := len(items) != want || spread
+		if variadic {
+			// The new argument goes before the variadic part, so any number
+			// of trailing arguments (or a spread) is fine.
+			mismatch = len(items) < want-1
+		}
+		if mismatch {
+			return nil, 0, nil, fmt.Errorf("the call at %s passes %d argument(s) where %s takes %d; it may pass a multi-value call or a spread, and sawmill cannot place the new argument. Nothing changed", site, len(items), d.Qualified(), want)
+		}
+		f.edits = append(f.edits, goListInsert(f.src, args, items, ai, arg))
 		calls++
 	}
 

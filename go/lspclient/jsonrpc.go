@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // jsonrpcRequest is a JSON-RPC 2.0 request.
@@ -127,6 +128,11 @@ func (c *conn) notify(method string, params any) error {
 	return c.write(req)
 }
 
+// writeTimeout bounds one message write. A server that stops reading its
+// stdin fills the pipe, and an unbounded write would hold the caller (and
+// writeMu, and every later caller) forever.
+const writeTimeout = 10 * time.Second
+
 func (c *conn) write(msg any) error {
 	data, err := json.Marshal(msg)
 	if err != nil {
@@ -137,11 +143,25 @@ func (c *conn) write(msg any) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	if _, err := io.WriteString(c.rwc, header); err != nil {
+	done := make(chan error, 1)
+	go func() {
+		if _, err := io.WriteString(c.rwc, header); err != nil {
+			done <- err
+			return
+		}
+		_, err := c.rwc.Write(data)
+		done <- err
+	}()
+	select {
+	case err := <-done:
 		return err
+	case <-time.After(writeTimeout):
+		// Closing the connection unblocks the stuck write; the server is
+		// treated as dead, and the pool starts a fresh one next time.
+		_ = c.rwc.Close()
+		<-done
+		return fmt.Errorf("writing to language server: stalled for %s", writeTimeout)
 	}
-	_, err = c.rwc.Write(data)
-	return err
 }
 
 func (c *conn) readLoop() {

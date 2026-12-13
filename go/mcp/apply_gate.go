@@ -57,38 +57,71 @@ func syntaxErrors(source []byte, adapter adapters.LanguageAdapter) (errs []synta
 	return errs, true
 }
 
-// parseGate checks every pending change and returns a refusal naming each
-// file that gains syntax errors, or "" when all of them parse at least as
-// well as before.
-func parseGate(root string, changes []forest.FileChange) string {
+// errorKey identifies a syntax error by the text of its line, which survives
+// the line moving: an edit elsewhere in the file shifts line numbers but not
+// the broken line's content.
+func errorKey(src []byte, e syntaxError) string {
+	lines := strings.Split(string(src), "\n")
+	if e.line-1 < len(lines) {
+		return strings.TrimSpace(lines[e.line-1])
+	}
+	return ""
+}
+
+// parseGate checks every pending change. It returns a refusal naming each
+// file that gains a syntax error (an error on a line that had none before),
+// and notes for files it could not check, so a skip is visible rather than
+// silent.
+func parseGate(root string, changes []forest.FileChange) (refusal string, notes []string) {
 	var bad []string
 	for _, c := range changes {
 		ext := strings.TrimPrefix(filepath.Ext(c.Path), ".")
 		adapter := adapters.ForExtension(ext)
-		if adapter == nil || !forest.ShouldParse(c.NewSource) {
+		if adapter == nil {
+			continue // not a language sawmill parses
+		}
+		rel := relPath(root, c.Path)
+		if !forest.ShouldParse(c.NewSource) {
+			notes = append(notes, fmt.Sprintf("%s: not syntax-checked (too large or minified to parse)", rel))
 			continue
 		}
 		after, ok := syntaxErrors(c.NewSource, adapter)
-		if !ok || len(after) == 0 {
+		if !ok {
+			bad = append(bad, fmt.Sprintf("  %s: the new content does not parse at all", rel))
 			continue
 		}
-		before := 0
+		if len(after) == 0 {
+			continue
+		}
+		before := map[string]int{}
 		if c.Original != nil {
-			b, _ := syntaxErrors(c.Original, adapter)
-			before = len(b)
+			if b, ok := syntaxErrors(c.Original, adapter); ok {
+				for _, e := range b {
+					before[errorKey(c.Original, e)]++
+				}
+			}
 		}
-		if len(after) <= before {
+		var fresh []syntaxError
+		for _, e := range after {
+			k := errorKey(c.NewSource, e)
+			if before[k] > 0 {
+				before[k]--
+				continue
+			}
+			fresh = append(fresh, e)
+		}
+		if len(fresh) == 0 {
 			continue
 		}
-		e := after[0]
+		e := fresh[0]
 		what := "syntax error"
 		if e.missing {
 			what = "missing token"
 		}
-		bad = append(bad, fmt.Sprintf("  %s:%d:%d: %s (%d error(s) after, %d before)", relPath(root, c.Path), e.line, e.col, what, len(after), before))
+		bad = append(bad, fmt.Sprintf("  %s:%d:%d: %s (%d new)", rel, e.line, e.col, what, len(fresh)))
 	}
 	if len(bad) == 0 {
-		return ""
+		return "", notes
 	}
-	return fmt.Sprintf("Refusing to apply: the pending change leaves %d file(s) unparseable. Nothing was written.\n%s\n", len(bad), strings.Join(bad, "\n"))
+	return fmt.Sprintf("Refusing to apply: the pending change leaves %d file(s) with new syntax errors. Nothing was written.\n%s\n", len(bad), strings.Join(bad, "\n")), notes
 }

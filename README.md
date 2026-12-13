@@ -147,7 +147,7 @@ AI Agent ──HTTP──▶ sawmill serve (HTTP MCP server, port 8765)
                        │    ├─ Store (SQLite)
                        │    └─ Watcher (fsnotify)
                        ├─ GitIndex (lazy AST snapshots per commit)
-                       └─ MCP Server (11 core tools, 68 with --all-tools)
+                       └─ MCP Server (13 core tools, 68 with --all-tools)
 ```
 
 - `sawmill serve` is the HTTP MCP server, listening on `127.0.0.1:8765`
@@ -167,7 +167,8 @@ AI Agent ──HTTP──▶ sawmill serve (HTTP MCP server, port 8765)
 68 tools, grouped by purpose. By default the server registers only the
 core set an agent editing code reaches for — `find_references`, `rename`,
 `add_parameter`, `remove_parameter`, `migrate_pattern`, `rename_file`,
-`query`, `search_code`, `apply`, `undo`, `parse` — and the rest with
+`query`, `search_code`, `find_symbol`, `languages`, `apply`, `undo`,
+`parse` — and the rest with
 `sawmill serve --all-tools` or `SAWMILL_TOOLS=all` (usage evidence in
 [docs/tool-surface.md](docs/tool-surface.md)). No tool needs a prior
 `parse`: pass `root` or any absolute path. Go references, renames and

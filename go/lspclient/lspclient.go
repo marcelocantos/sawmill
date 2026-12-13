@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -184,6 +185,7 @@ func (c *Client) initialize(ctx context.Context) error {
 				},
 				"definition":         map[string]any{},
 				"references":         map[string]any{},
+				"implementation":     map[string]any{},
 				"rename":             map[string]any{"prepareSupport": true},
 				"publishDiagnostics": map[string]any{"versionSupport": true},
 				"synchronization":    map[string]any{},
@@ -284,6 +286,13 @@ func (c *Client) Definition(ctx context.Context, file string, line, col uint32) 
 	return c.locations(ctx, "textDocument/definition", file, line, col, nil)
 }
 
+// Implementation returns the implementations of the symbol at the given
+// position: for an interface method, the concrete methods; for a concrete
+// method, the interface methods it satisfies.
+func (c *Client) Implementation(ctx context.Context, file string, line, col uint32) ([]Location, error) {
+	return c.locations(ctx, "textDocument/implementation", file, line, col, nil)
+}
+
 // References returns all reference locations for the symbol at the given
 // position, including its declaration.
 func (c *Client) References(ctx context.Context, file string, line, col uint32) ([]Location, error) {
@@ -349,18 +358,27 @@ type TextEdit struct {
 	NewText    string
 }
 
-// Rename asks the server to rename the symbol at the given position and
-// returns the edits per absolute file path. The server refuses renames that
-// would not type-check (a conflict, a name in another module); that refusal
-// comes back as the error.
-func (c *Client) Rename(ctx context.Context, file string, line, col uint32, newName string) (map[string][]TextEdit, error) {
+// RenameResult is a server's rename: edits per absolute file path, as byte
+// offsets into Sources[path], the bytes the offsets were computed against.
+// A caller builds its change from Sources, never from a later read, so an
+// edit can only ever land on the text the server saw.
+type RenameResult struct {
+	Edits   map[string][]TextEdit
+	Sources map[string][]byte
+}
+
+// Rename asks the server to rename the symbol at the given position. The
+// server refuses renames that would not type-check (a conflict, a name in
+// another module); that refusal comes back as the error. So does any edited
+// file that changed on disk after the server was last told about it.
+func (c *Client) Rename(ctx context.Context, file string, line, col uint32, newName string) (*RenameResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ctx, cancel := c.ensureContext(ctx)
 	defer cancel()
 	c.syncLocked()
 
-	var out map[string][]TextEdit
+	out := &RenameResult{Edits: map[string][]TextEdit{}, Sources: map[string][]byte{}}
 	err := c.withOpen(file, func(uri string, content []byte, _ int) error {
 		var raw struct {
 			Changes         map[string][]lspTextEdit `json:"changes"`
@@ -389,16 +407,16 @@ func (c *Client) Rename(ctx context.Context, file string, line, col uint32, newN
 			}
 			byURI[dc.TextDocument.URI] = append(byURI[dc.TextDocument.URI], dc.Edits...)
 		}
-		out = make(map[string][]TextEdit, len(byURI))
 		for u, edits := range byURI {
 			path := uriToFile(u)
-			src, err := os.ReadFile(path)
+			src, err := c.readUnchanged(path)
 			if err != nil {
-				return fmt.Errorf("reading %s: %w", path, err)
+				return err
 			}
+			out.Sources[path] = src
 			starts := lineStarts(src)
 			for _, e := range edits {
-				out[path] = append(out[path], TextEdit{
+				out.Edits[path] = append(out.Edits[path], TextEdit{
 					Start:   c.offset(src, starts, e.Range.Start.Line, e.Range.Start.Character),
 					End:     c.offset(src, starts, e.Range.End.Line, e.Range.End.Character),
 					NewText: e.NewText,
@@ -437,6 +455,43 @@ func (c *Client) offset(src []byte, starts []int, line, character uint32) uint {
 		return uint(off)
 	}
 	return uint(start + byteOffsetForUTF16(lineText(src, int(line)), int(character)))
+}
+
+// ErrChangedUnderServer means a file changed on disk after the server was
+// last told about it, so positions the server computed may not match it.
+var ErrChangedUnderServer = errors.New("file changed on disk while the language server was answering; retry")
+
+// readUnchanged reads path and confirms it is the version the server last
+// heard about: its modification time still matches the watch snapshot taken
+// before the request. Without that check an edit made between the server's
+// answer and this read would receive offsets computed for other bytes.
+func (c *Client) readUnchanged(path string) ([]byte, error) {
+	before, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || !after.ModTime().Equal(before.ModTime()) {
+		return nil, fmt.Errorf("%s: %w", path, ErrChangedUnderServer)
+	}
+	if c.watched != nil {
+		if seen, ok := c.watched[path]; ok && !seen.Equal(before.ModTime()) {
+			return nil, fmt.Errorf("%s: %w", path, ErrChangedUnderServer)
+		}
+	}
+	return src, nil
+}
+
+// ReadUnchanged is readUnchanged for callers outside a request: it reads a
+// file the server answered about and refuses if it changed since.
+func (c *Client) ReadUnchanged(path string) ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.readUnchanged(path)
 }
 
 // Diagnostics collects diagnostics for the given file. It opens the file and

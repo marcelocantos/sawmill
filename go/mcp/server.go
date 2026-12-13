@@ -60,7 +60,11 @@ func directLoader(root string) (*model.CodebaseModel, func(), error) {
 // All exported methods are safe for concurrent use — the mu field serialises
 // access to phase.
 type Handler struct {
-	mu sync.Mutex
+	// callMu makes each tool call one step: binding the root and running
+	// the tool happen under it, so a concurrent call on the same session
+	// cannot switch the project in between.
+	callMu sync.Mutex
+	mu     sync.Mutex
 	// phase is nil while unbound: before the first parse, and after Close.
 	phase *boundPhase
 
@@ -124,6 +128,8 @@ func (h *Handler) Close() {
 // Returns (text, isError, err) where isError means a tool-level error
 // (returned to the user) vs err which is a transport/system error.
 func (h *Handler) Call(name string, args map[string]any) (string, bool, error) {
+	h.callMu.Lock()
+	defer h.callMu.Unlock()
 	if name != "parse" {
 		if msg, failed := h.autoBind(name, args); failed {
 			return msg, true, nil
@@ -304,7 +310,9 @@ func makeToolHandler(srv *server.MCPServer, resolve HandlerResolver, name string
 		// client for its workspace roots, so a first call needs no parse.
 		if srv != nil && name != "parse" && h.unbound() && bindTarget(args) == "" {
 			if root := clientRoot(ctx, srv); root != "" {
-				args["root"] = root
+				// A hint, not a request: it binds only a session that is
+				// still unbound when the call runs.
+				args[clientRootArg] = root
 			}
 		}
 		text, isError, err := h.Call(name, args)

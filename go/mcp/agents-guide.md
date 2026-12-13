@@ -123,8 +123,8 @@ replaces any unapplied pending changes.
 
 **Tool surface.** By default the server registers the core set:
 `find_references`, `rename`, `add_parameter`, `remove_parameter`,
-`migrate_pattern`, `rename_file`, `query`, `search_code`, `apply`,
-`undo`, `parse`. The tools documented below beyond that set need the
+`migrate_pattern`, `rename_file`, `query`, `search_code`, `find_symbol`,
+`languages`, `apply`, `undo`, `parse`. The tools documented below beyond that set need the
 server started with `--all-tools` (or `SAWMILL_TOOLS=all`). See
 docs/tool-surface.md for why.
 

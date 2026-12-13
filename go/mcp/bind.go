@@ -25,12 +25,18 @@ import (
 // from which the project root can be inferred.
 var pathArgs = []string{"path", "file", "from", "target_file", "source_file"}
 
+// clientRootArg carries the client's workspace root into a call. Unlike
+// root, it never switches a bound session.
+const clientRootArg = "_client_root"
+
 // bindTarget returns the directory a call names as its project: root if
-// given, else the repository enclosing the first absolute path argument.
+// given, else the repository enclosing the first absolute path argument,
+// else the client's workspace root.
 func bindTarget(args map[string]any) string {
 	if root := optString(args, "root"); root != "" {
 		return root
 	}
+	defer delete(args, clientRootArg)
 	for _, key := range pathArgs {
 		v := optString(args, key)
 		if v == "" || !filepath.IsAbs(v) {
@@ -40,7 +46,7 @@ func bindTarget(args map[string]any) string {
 			return projectRootFor(v)
 		}
 	}
-	return ""
+	return optString(args, clientRootArg)
 }
 
 // projectRootFor returns the project a path belongs to: the nearest

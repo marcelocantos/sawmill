@@ -317,12 +317,16 @@ func (h *Handler) renameGo(m *model.CodebaseModel, accessors []*forest.FileAcces
 		if !ok {
 			return nil, fmt.Sprintf("%s has no line %d", relPath(m.Root, file), line), true
 		}
-		// Point at the identifier: the anchor may sit at the start of a line
-		// that holds the name further along.
-		if idx := identIndexFrom(src, off, bare); idx >= 0 {
-			line, col = lineColForOffset(src, uint(idx))
+		// The anchor must sit on an occurrence of the name. A line anchor
+		// with no column (column 1) may instead name a line holding exactly
+		// one occurrence. Anything else is refused: passing a position that
+		// is not `from` to gopls renames whatever is there.
+		at, refusal := resolveAnchor(src, off, col, bare)
+		if refusal != "" {
+			return nil, fmt.Sprintf("%s:%d:%d: %s; nothing renamed.", relPath(m.Root, file), line, col, refusal), true
 		}
-		changes, err := goRenameChanges(m, file, line, col, to)
+		line, col = lineColForOffset(src, at)
+		changes, err := goRenameChanges(m, file, line, col, bare, to)
 		if err != nil {
 			return nil, err.Error(), true
 		}
@@ -339,7 +343,7 @@ func (h *Handler) renameGo(m *model.CodebaseModel, accessors []*forest.FileAcces
 	switch {
 	case len(decls) == 1:
 		d := decls[0]
-		changes, err := goRenameChanges(m, d.File, d.Line, d.Col, to)
+		changes, err := goRenameChanges(m, d.File, d.Line, d.Col, d.Name, to)
 		if err != nil {
 			return nil, err.Error(), true
 		}
@@ -379,30 +383,44 @@ func lineColForOffset(src []byte, off uint) (int, int) {
 	return line, col
 }
 
-// identIndexFrom returns the offset of the first whole-identifier occurrence
-// of name at or after off on the same line, or -1.
-func identIndexFrom(src []byte, off uint, name string) int {
-	end := len(src)
-	if nl := strings.IndexByte(string(src[off:]), '\n'); nl >= 0 {
-		end = int(off) + nl
-	}
+// resolveAnchor finds the occurrence of name an anchor at off names. The
+// identifier under off must be name; failing that, an anchor at column 1
+// (a bare line anchor) may name a line with exactly one occurrence.
+func resolveAnchor(src []byte, off uint, col int, name string) (uint, string) {
 	isIdent := func(b byte) bool {
 		return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0x80
 	}
-	// The anchor may point inside the identifier; back up to its start.
-	start := int(off)
-	for start > 0 && isIdent(src[start-1]) {
+	start := off
+	for start > 0 && start <= uint(len(src)) && isIdent(src[start-1]) {
 		start--
 	}
-	for i := start; i+len(name) <= end; i++ {
-		if string(src[i:i+len(name)]) != name {
-			continue
-		}
-		if (i == 0 || !isIdent(src[i-1])) && (i+len(name) == len(src) || !isIdent(src[i+len(name)])) {
-			return i
+	if expectIdent(src, start, name) {
+		return start, ""
+	}
+	if col > 1 {
+		return 0, fmt.Sprintf("the anchor is not on %q", name)
+	}
+	lineStart := off
+	for lineStart > 0 && src[lineStart-1] != '\n' {
+		lineStart--
+	}
+	lineEnd := off
+	for lineEnd < uint(len(src)) && src[lineEnd] != '\n' {
+		lineEnd++
+	}
+	var hits []uint
+	for i := lineStart; i+uint(len(name)) <= lineEnd; i++ {
+		if expectIdent(src, i, name) {
+			hits = append(hits, i)
 		}
 	}
-	return -1
+	switch len(hits) {
+	case 1:
+		return hits[0], ""
+	case 0:
+		return 0, fmt.Sprintf("the line does not contain %q", name)
+	}
+	return 0, fmt.Sprintf("the line contains %q %d times; give the column of the one to rename", name, len(hits))
 }
 
 // byteOffsetForLineCol converts a 1-based line and column to a byte offset.
@@ -1535,7 +1553,8 @@ func (h *Handler) handleApply(args map[string]any) (string, bool, error) {
 		return fmt.Sprintf("Pending %d change(s). Set confirm=true to apply.", totalPending), false, nil
 	}
 
-	if refusal := parseGate(p.model.Root, p.pending.Changes); refusal != "" {
+	refusal, gateNotes := parseGate(p.model.Root, p.pending.Changes)
+	if refusal != "" {
 		return refusal, true, nil
 	}
 
@@ -1586,7 +1605,11 @@ func (h *Handler) handleApply(args map[string]any) (string, bool, error) {
 		p.model.ReindexNow(changedPaths)
 	}
 
-	return fmt.Sprintf("Applied %d change(s). Backups created. Call undo to revert.", applied), false, nil
+	msg := fmt.Sprintf("Applied %d change(s). Backups created. Call undo to revert.", applied)
+	if len(gateNotes) > 0 {
+		msg += "\n" + strings.Join(gateNotes, "\n")
+	}
+	return msg, false, nil
 }
 
 // ---- undo -----------------------------------------------------------------

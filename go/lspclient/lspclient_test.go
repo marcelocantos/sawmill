@@ -6,10 +6,12 @@ package lspclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -175,5 +177,45 @@ func TestDiagnosticsTimeoutIsAnError(t *testing.T) {
 	diags, err := c.diagnostics(context.Background(), f, 200*time.Millisecond)
 	if err == nil {
 		t.Fatalf("diagnostics with no publication returned %v and no error", diags)
+	}
+}
+
+// High 4: a file that changed after the server last heard about it is
+// refused, so offsets computed for the old bytes never land on the new.
+func TestReadUnchangedRefusesEditedFile(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "x.go")
+	if err := os.WriteFile(f, []byte("package x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, _ := os.Stat(f)
+	c := &Client{watched: map[string]time.Time{f: info.ModTime()}}
+	if _, err := c.ReadUnchanged(f); err != nil {
+		t.Fatalf("unchanged file refused: %v", err)
+	}
+	later := info.ModTime().Add(time.Second)
+	if err := os.WriteFile(f, []byte("package x\n\nvar moved = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(f, later, later)
+	if _, err := c.ReadUnchanged(f); !errors.Is(err, ErrChangedUnderServer) {
+		t.Fatalf("edited file: err = %v, want ErrChangedUnderServer", err)
+	}
+}
+
+// Medium 9: a server that stops reading cannot hold a write forever.
+func TestWriteToStalledServerTimesOut(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits for the write timeout")
+	}
+	clientEnd, serverEnd := net.Pipe() // nobody reads serverEnd
+	defer serverEnd.Close()
+	c := newConn(clientEnd)
+	start := time.Now()
+	err := c.notify("x", map[string]any{"pad": strings.Repeat("y", 1<<16)})
+	if err == nil {
+		t.Fatal("write to a stalled server returned no error")
+	}
+	if d := time.Since(start); d > writeTimeout+5*time.Second {
+		t.Fatalf("write took %s", d)
 	}
 }

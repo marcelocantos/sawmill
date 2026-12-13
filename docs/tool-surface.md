@@ -1,6 +1,6 @@
 # Default tool surface (🎯T120)
 
-Sawmill registers 11 tools by default and all 68 with
+Sawmill registers 13 tools by default and all 68 with
 `sawmill serve --all-tools` (or `SAWMILL_TOOLS=all`). The list lives in
 `go/mcp/surface.go` (`CoreTools`).
 
@@ -39,14 +39,16 @@ carried.
 | migrate_pattern | Structural rewrite with import management |
 | rename_file | Moves with import updates; no plain-tool equivalent |
 | query | Structural search, and the doc-comment audit (`exported`, `undocumented`) |
-| search_code | The one discovery search |
+| search_code | Discovery by partial name or doc text |
+| find_symbol | Discovery by exact name; called, and asked for in review |
+| languages | Capability cards; an agent needs them before trusting a verb in a weaker language |
 | apply, undo | Needed by every transform |
 | parse | Kept for clients that still call it first; never required |
 
-`languages`, `add_field` and `find_symbol` had calls but stay out:
-`languages` was ritual before a real call, `find_symbol` overlaps
-`search_code`, and `add_field` writes malformed code in Python and SQL
-(🎯T122), which apply's parse gate now refuses.
+`add_field` had calls but stays out: it writes malformed code in Python
+and SQL (🎯T122), which apply's parse gate now refuses. `languages` and
+`find_symbol` were first left out and restored after review: without
+them an agent loses its capability check and exact-name lookup.
 
 Each core tool's description opens with when to choose it over rg, sed or
 an edit, and says what it cannot do (`coreDescriptions` in surface.go).

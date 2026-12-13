@@ -35,7 +35,7 @@ changes.
 ```
 go/
   cmd/sawmill/main.go — CLI entry point (serve, version)
-  mcp/              — MCP server (68 tools; 11 core registered by default, surface.go)
+  mcp/              — MCP server (68 tools; 13 core registered by default, surface.go)
     server.go       — Per-session Handler + tool registration with mcp-go
     tools.go        — All tool handler implementations
     helpers.go      — Batch transform helpers, parameter editing
