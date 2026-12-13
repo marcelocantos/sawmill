@@ -157,7 +157,7 @@ func TestEquivalencePersistsAcrossHandlers(t *testing.T) {
 	h1.Close()
 
 	// Open a fresh handler at the same root.
-	h2 := NewHandler()
+	h2 := closedAtEnd(t, NewHandler())
 	if text, isErr, err := h2.handleParse(map[string]any{"path": root}); err != nil || isErr {
 		t.Fatalf("re-parse: err=%v isErr=%v text=%s", err, isErr, text)
 	}

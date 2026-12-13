@@ -228,7 +228,7 @@ func TestFixPersistsAcrossHandlers(t *testing.T) {
 	}
 	h1.Close()
 
-	h2 := NewHandler()
+	h2 := closedAtEnd(t, NewHandler())
 	defer h2.Close()
 	if text, isErr, _ := h2.handleParse(map[string]any{"path": root}); isErr {
 		t.Fatalf("re-parse: %s", text)

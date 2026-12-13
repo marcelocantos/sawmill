@@ -10,7 +10,7 @@ import (
 )
 
 func TestMergeThreeWay_InlineClean(t *testing.T) {
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	args := map[string]any{
 		"language": "py",
 		"path":     "calc.py",
@@ -52,7 +52,7 @@ func TestMergeThreeWay_InlineClean(t *testing.T) {
 }
 
 func TestMergeThreeWay_InlineConflict(t *testing.T) {
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	args := map[string]any{
 		"language": "py",
 		"path":     "calc.py",
@@ -81,7 +81,7 @@ func TestMergeThreeWay_InlineConflict(t *testing.T) {
 }
 
 func TestMergeThreeWay_MissingSide(t *testing.T) {
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	args := map[string]any{
 		"language":     "py",
 		"base_content": "x = 1\n",
@@ -95,7 +95,7 @@ func TestMergeThreeWay_MissingSide(t *testing.T) {
 }
 
 func TestMergeThreeWay_AdapterFromPath(t *testing.T) {
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	args := map[string]any{
 		"path":           "x.go",
 		"base_content":   "package x\n\nfunc A() int { return 1 }\n",

@@ -50,7 +50,7 @@ func TestTransformMultiRootTwoRoots(t *testing.T) {
 		"lib.py": "y = \"hello\"\n",
 	})
 
-	h := NewHandlerWithLoader(loaderForDirs())
+	h := closedAtEnd(t, NewHandlerWithLoader(loaderForDirs()))
 
 	rootsJSON, _ := json.Marshal([]string{root1, root2})
 	transformsJSON, _ := json.Marshal([]transformSpec{
@@ -132,7 +132,7 @@ func TestTransformMultiRootPendingIsolation(t *testing.T) {
 		"b.py": "y = \"hello\"\n",
 	})
 
-	h := NewHandlerWithLoader(loaderForDirs())
+	h := closedAtEnd(t, NewHandlerWithLoader(loaderForDirs()))
 
 	// Prime a single-root pending change on the handler's own session model.
 	_, _, _ = h.handleParse(map[string]any{"path": root1})
@@ -179,7 +179,7 @@ func TestTransformMultiRootBadRoot(t *testing.T) {
 	})
 	badRoot := "/nonexistent/path/that/does/not/exist"
 
-	h := NewHandlerWithLoader(loaderForDirs())
+	h := closedAtEnd(t, NewHandlerWithLoader(loaderForDirs()))
 
 	rootsJSON, _ := json.Marshal([]string{goodRoot, badRoot})
 	transformsJSON, _ := json.Marshal([]transformSpec{
@@ -240,7 +240,7 @@ func TestTransformMultiRootThreeRoots(t *testing.T) {
 	})
 	badRoot := "/nonexistent/does-not-exist-for-t25"
 
-	h := NewHandlerWithLoader(loaderForDirs())
+	h := closedAtEnd(t, NewHandlerWithLoader(loaderForDirs()))
 
 	rootsJSON, _ := json.Marshal([]string{root1, root2, badRoot})
 	transformsJSON, _ := json.Marshal([]transformSpec{

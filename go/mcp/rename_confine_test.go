@@ -13,7 +13,7 @@ import (
 // (so tests can place files OUTSIDE the root to exercise containment).
 func parseHandlerRooted(t *testing.T, root string) *Handler {
 	t.Helper()
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	text, isErr, err := h.handleParse(map[string]any{"path": root})
 	if err != nil {
 		t.Fatalf("handleParse: %v", err)
