@@ -93,7 +93,7 @@ func Foo(x int, y int) int {
 `, "use y in Foo body")
 
 	// Parse and run blame.
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	if text, isErr, err := h.handleParse(map[string]any{"path": dir}); err != nil {
 		t.Fatalf("parse error: %v", err)
 	} else if isErr {
@@ -158,7 +158,7 @@ func Foo() int { return 1 }
 	gitCommit(t, dir, "other.go", "package lib\n\nfunc Other() {}\n", "add Other")
 	gitCommit(t, dir, "another.go", "package lib\n\nfunc Another() {}\n", "add Another")
 
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	if text, isErr, err := h.handleParse(map[string]any{"path": dir}); err != nil || isErr {
 		t.Fatalf("parse: err=%v text=%s", err, text)
 	}
@@ -198,7 +198,7 @@ type Config struct {
 }
 `, "add Config")
 
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	if text, isErr, err := h.handleParse(map[string]any{"path": dir}); err != nil || isErr {
 		t.Fatalf("parse: err=%v text=%s", err, text)
 	}

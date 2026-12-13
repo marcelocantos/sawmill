@@ -4,6 +4,9 @@
 package gitrepo_test
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -101,6 +104,52 @@ func TestHeadAndResolve(t *testing.T) {
 	}
 	if resolved != commitB {
 		t.Errorf("Resolve(HEAD) = %s, want %s", resolved, commitB)
+	}
+}
+
+// TestOpenLinkedWorktreeReadsHEAD is the linked-worktree case: HEAD in the
+// worktree git dir is a symbolic ref, and the branch itself lives in the
+// common git dir. Opening without commondir support returns
+// "reading HEAD: reference not found".
+func TestOpenLinkedWorktreeReadsHEAD(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	parent := t.TempDir()
+	main := filepath.Join(parent, "main")
+	linked := filepath.Join(parent, "linked")
+	if err := os.MkdirAll(main, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s: %v\n%s", args, err, out)
+		}
+	}
+	gitCmd(main, "init", "-b", "master")
+	if err := os.WriteFile(filepath.Join(main, "f.txt"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(main, "add", "f.txt")
+	gitCmd(main, "commit", "-m", "init")
+	gitCmd(main, "worktree", "add", "-b", "side", linked)
+
+	repo, err := gitrepo.Open(linked)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := repo.Head(); err != nil {
+		t.Fatalf("Head: %v", err)
 	}
 }
 

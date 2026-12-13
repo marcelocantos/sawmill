@@ -4,9 +4,17 @@
 package store
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
+	"log"
 	"math"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"modernc.org/sqlite"
 )
 
 // PageRank parameters. Defaults are tuned to converge quickly on the kinds
@@ -30,17 +38,140 @@ var edgeKindWeights = map[string]float64{
 	"import_use": 0.2,
 }
 
-// RecomputeImportance runs a weighted PageRank pass over symbol_refs and
-// writes the result back into symbols.importance. Safe to call on an empty
-// store; it just leaves every importance at zero.
-//
-// Complexity: O(iterations × |resolved edges| + |symbols|). On the sawmill
-// repo (~5k symbols, ~20k edges) it completes in well under a second.
-func (s *Store) RecomputeImportance() error {
+type rankMap map[int64]float64
+
+type rankCache struct {
+	current    atomic.Pointer[rankMap]
+	compute    sync.Mutex // only refreshes serialize, never readers or indexers
+	dirtySince atomic.Pointer[time.Time]
+	retryAfter atomic.Pointer[time.Time]
+	changed    chan struct{}
+	ctx        context.Context
+	stop       context.CancelFunc
+	done       chan struct{}
+}
+
+// Each SQL statement pins one immutable snapshot, including across a swap.
+// Pass a query ID, never a Go pointer, through the SQLite driver.
+var rankQueries sync.Map
+var nextRankQuery atomic.Int64
+
+func init() {
+	err := sqlite.RegisterScalarFunction("sawmill_rank", 2, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		snapshot, ok := rankQueries.Load(args[0])
+		id, valid := args[1].(int64)
+		if !ok || !valid {
+			return float64(0), nil
+		}
+		return snapshot.(rankMap)[id], nil
+	})
+	if err != nil {
+		panic(err)
+	}
+}
+
+func (s *Store) pinRanks() int64 {
+	key := nextRankQuery.Add(1)
+	if snapshot := s.ranks.current.Load(); snapshot != nil {
+		rankQueries.Store(key, *snapshot)
+	}
+	return key
+}
+
+// ScheduleImportance queues a refresh even after a warm load with no
+// changed files. Scores live in memory, so a reopened store needs a pass.
+func (s *Store) ScheduleImportance() { s.graphChanged() }
+
+func (s *Store) graphChanged() {
+	if s.ranks.dirtySince.Load() == nil {
+		now := time.Now()
+		s.ranks.dirtySince.CompareAndSwap(nil, &now)
+	}
+	select {
+	case s.ranks.changed <- struct{}{}:
+	default:
+	}
+}
+
+const (
+	rankMaxDelay = 30 * time.Second
+	rankQuiet    = 2 * time.Second
+	rankInterval = 10 * time.Second
+	rankRetry    = time.Minute
+)
+
+func (s *Store) rankLoop() {
+	defer close(s.ranks.done)
+	var timer *time.Timer
+	var tick <-chan time.Time
+	var earliest time.Time
+	for {
+		select {
+		case <-s.ranks.ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			return
+		case <-s.ranks.changed:
+			since := s.ranks.dirtySince.Load()
+			if since == nil {
+				continue
+			}
+			// Further edits may move the quiet deadline, never the burst deadline.
+			delay := max(min(rankQuiet, time.Until(since.Add(rankMaxDelay))), time.Until(earliest))
+			if retry := s.ranks.retryAfter.Load(); retry != nil {
+				delay = max(delay, time.Until(*retry))
+			}
+			if timer == nil {
+				timer = time.NewTimer(delay)
+			} else {
+				timer.Reset(delay)
+			}
+			tick = timer.C
+		case <-tick:
+			tick = nil
+			if retry := s.ranks.retryAfter.Load(); retry != nil && time.Until(*retry) > 0 {
+				timer.Reset(time.Until(*retry))
+				tick = timer.C
+				continue
+			}
+			if s.ranks.dirtySince.Load() == nil {
+				continue
+			}
+			earliest = time.Now().Add(rankInterval)
+			if err := s.RecomputeImportance(); err != nil && s.ranks.ctx.Err() == nil {
+				log.Printf("sawmill: keeping previous ranks after refresh failed: %v; retry in %s", err, rankRetry)
+			}
+		}
+	}
+}
+
+// RecomputeImportance takes a consistent WAL snapshot, releases the connection
+// before PageRank iteration and publishes the result in a single pointer swap.
+func (s *Store) RecomputeImportance() (err error) {
+	s.ranks.compute.Lock()
+	defer s.ranks.compute.Unlock()
+	// Edits during the scan start the next burst and cannot be lost.
+	s.ranks.dirtySince.Store(nil)
+	defer func() {
+		if err != nil {
+			retry := time.Now().Add(rankRetry)
+			s.ranks.retryAfter.Store(&retry)
+			s.graphChanged()
+		} else {
+			s.ranks.retryAfter.Store(nil)
+		}
+	}()
+	ctx := s.ranks.ctx
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	// Step 1: load all resolved edges (both src and dst resolved to symbol ids).
 	// Unresolved edges are excluded — they have no meaningful PageRank
 	// contribution because the destination doesn't exist as a known symbol.
-	rows, err := s.db.Query(`
+	rows, err := tx.QueryContext(ctx, `
 		SELECT r.src_symbol_id, dst.id, r.kind
 		FROM symbol_refs r
 		JOIN symbols dst
@@ -75,10 +206,13 @@ func (s *Store) RecomputeImportance() error {
 		nodes[dst] = true
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("reading edges: %w", err)
+	}
 
 	// Step 2: include all symbols as nodes (even ones with no edges) so the
 	// distribution sums to 1 and dangling nodes are handled correctly.
-	allRows, err := s.db.Query("SELECT id FROM symbols")
+	allRows, err := tx.QueryContext(ctx, "SELECT id FROM symbols")
 	if err != nil {
 		return fmt.Errorf("loading symbol ids: %w", err)
 	}
@@ -91,21 +225,29 @@ func (s *Store) RecomputeImportance() error {
 		nodes[id] = true
 	}
 	allRows.Close()
-
+	if err := allRows.Err(); err != nil {
+		return fmt.Errorf("reading symbols: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
 	if len(nodes) == 0 {
+		s.ranks.current.Store(nil)
 		return nil
 	}
-
 	// Step 3: run PageRank.
 	n := float64(len(nodes))
 	base := (1 - pageRankDamping) / n
-	rank := make(map[int64]float64, len(nodes))
+	rank := make(rankMap, len(nodes))
 	for v := range nodes {
 		rank[v] = 1.0 / n
 	}
-	next := make(map[int64]float64, len(nodes))
+	next := make(rankMap, len(nodes))
 
 	for iter := 0; iter < pageRankIterations; iter++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var dangling float64
 		for v := range nodes {
 			next[v] = base
@@ -142,32 +284,8 @@ func (s *Store) RecomputeImportance() error {
 		}
 	}
 
-	// Step 4: write back. One UPDATE per node would be N queries; batch via
-	// CASE WHEN won't fit cleanly for thousands of rows, so just do a
-	// transaction with prepared statement.
-	tx, err := s.db.Begin()
-	if err != nil {
-		return fmt.Errorf("beginning importance update: %w", err)
-	}
-	defer tx.Rollback() //nolint:errcheck
-
-	// Zero out everything first — symbols absent from `rank` (none here, but
-	// defensive against schema changes) should reset to 0.
-	if _, err := tx.Exec("UPDATE symbols SET importance = 0"); err != nil {
-		return fmt.Errorf("zeroing importance: %w", err)
-	}
-
-	stmt, err := tx.Prepare("UPDATE symbols SET importance = ? WHERE id = ?")
-	if err != nil {
-		return fmt.Errorf("preparing importance update: %w", err)
-	}
-	defer stmt.Close()
-	for v, r := range rank {
-		if _, err := stmt.Exec(r, v); err != nil {
-			return fmt.Errorf("updating importance for %d: %w", v, err)
-		}
-	}
-	return tx.Commit()
+	s.ranks.current.Store(&rank)
+	return nil
 }
 
 // CentralSymbol is one row from CentralSymbols — a symbol record plus its
@@ -183,11 +301,13 @@ func (s *Store) CentralSymbols(pathGlob, kind string, limit int) ([]CentralSymbo
 	if limit <= 0 {
 		limit = 50
 	}
+	key := s.pinRanks()
+	defer rankQueries.Delete(key)
 	q := `SELECT name, kind, file_path, start_line, start_col, end_line, end_col,
-	             start_byte, end_byte, importance
-	      FROM symbols
-	      WHERE importance > 0`
-	args := []any{}
+              start_byte, end_byte, sawmill_rank(?, id) AS score
+       FROM symbols
+       WHERE score > 0`
+	args := []any{key}
 	if kind != "" {
 		q += " AND kind = ?"
 		args = append(args, kind)
@@ -196,7 +316,7 @@ func (s *Store) CentralSymbols(pathGlob, kind string, limit int) ([]CentralSymbo
 		q += " AND file_path GLOB ?"
 		args = append(args, pathGlob)
 	}
-	q += " ORDER BY importance DESC LIMIT ?"
+	q += " ORDER BY score DESC LIMIT ?"
 	args = append(args, limit)
 
 	rows, err := s.db.Query(q, args...)

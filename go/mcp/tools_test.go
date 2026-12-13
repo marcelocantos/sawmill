@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // testHandler creates a Handler and parses a temp directory containing
@@ -25,7 +26,7 @@ func testHandler(t *testing.T, files map[string]string) *Handler {
 			t.Fatalf("writing %s: %v", name, err)
 		}
 	}
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	text, isErr, err := h.handleParse(map[string]any{"path": dir})
 	if err != nil {
 		t.Fatalf("handleParse: %v", err)
@@ -49,7 +50,7 @@ func testHandlerWithDir(t *testing.T, files map[string]string) (*Handler, string
 			t.Fatalf("writing %s: %v", name, err)
 		}
 	}
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	text, isErr, err := h.handleParse(map[string]any{"path": dir})
 	if err != nil {
 		t.Fatalf("handleParse: %v", err)
@@ -77,7 +78,7 @@ func TestParseDirectory(t *testing.T) {
 		}
 	}
 
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	text, isErr, err := h.handleParse(map[string]any{"path": dir})
 	if err != nil {
 		t.Fatalf("handleParse error: %v", err)
@@ -466,7 +467,7 @@ func TestDeleteConvention(t *testing.T) {
 
 	// Delete via the model (no handler for delete_convention).
 	h.mu.Lock()
-	deleted, err := h.model.DeleteConvention("doomed")
+	deleted, err := h.phase.model.DeleteConvention("doomed")
 	h.mu.Unlock()
 	if err != nil {
 		t.Fatalf("DeleteConvention error: %v", err)
@@ -644,7 +645,17 @@ func main() { a(); b(); c() }
 `,
 	})
 
-	text, isErr, err := h.handleCentralSymbols(map[string]any{"limit": 5})
+	deadline := time.Now().Add(5 * time.Second)
+	var text string
+	var isErr bool
+	var err error
+	for {
+		text, isErr, err = h.handleCentralSymbols(map[string]any{"limit": 5})
+		if err != nil || isErr || strings.Contains(text, "helper") || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	if err != nil || isErr {
 		t.Fatalf("central_symbols: err=%v isErr=%v text=%s", err, isErr, text)
 	}
@@ -750,7 +761,7 @@ func TestFindReferences(t *testing.T) {
 }
 
 func TestGetAgentPrompt(t *testing.T) {
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	text, _, err := h.handleGetAgentPrompt(nil)
 	if err != nil {
 		t.Fatalf("handleGetAgentPrompt error: %v", err)
@@ -899,7 +910,7 @@ func TestRenameNoOccurrences(t *testing.T) {
 }
 
 func TestRequireModelBeforeParse(t *testing.T) {
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 
 	// All tools except parse should fail before parse is called.
 	text, isErr, err := h.handleRename(map[string]any{
@@ -1098,7 +1109,7 @@ func TestRenameFileTypeScript(t *testing.T) {
 
 func TestRenameFileCpp(t *testing.T) {
 	h, _ := testHandlerWithDir(t, map[string]string{
-		"util.h":  "void helper();\n",
+		"util.h":   "void helper();\n",
 		"main.cpp": "#include \"util.h\"\n\nint main() { helper(); }\n",
 	})
 
@@ -1336,7 +1347,7 @@ func TestCloneAndAdaptTargetNotFound(t *testing.T) {
 // --- LSP tool tests (graceful degradation) ---
 
 func TestHoverNoModel(t *testing.T) {
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	text, isErr, err := h.handleHover(map[string]any{
 		"file":   "/tmp/test.py",
 		"line":   float64(1),
@@ -1376,7 +1387,7 @@ func TestHoverNoLSP(t *testing.T) {
 }
 
 func TestDefinitionNoModel(t *testing.T) {
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	text, isErr, err := h.handleDefinition(map[string]any{
 		"file":   "/tmp/test.go",
 		"line":   float64(1),
@@ -1394,7 +1405,7 @@ func TestDefinitionNoModel(t *testing.T) {
 }
 
 func TestLspReferencesNoModel(t *testing.T) {
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	text, isErr, err := h.handleLspReferences(map[string]any{
 		"file":   "/tmp/test.rs",
 		"line":   float64(1),
@@ -1412,7 +1423,7 @@ func TestLspReferencesNoModel(t *testing.T) {
 }
 
 func TestDiagnosticsNoModel(t *testing.T) {
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	text, isErr, err := h.handleDiagnostics(map[string]any{
 		"file": "/tmp/test.ts",
 	})
@@ -1428,7 +1439,7 @@ func TestDiagnosticsNoModel(t *testing.T) {
 }
 
 func TestHoverMissingParams(t *testing.T) {
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 	text, isErr, err := h.handleHover(map[string]any{
 		"file": "/tmp/test.py",
 	})
@@ -1713,6 +1724,24 @@ func main() {
 	if !strings.Contains(text, "Printf") {
 		t.Errorf("expected 'Printf' in output, got: %s", text)
 	}
+	functions := dependencyKindLine(text, "Functions")
+	types := dependencyKindLine(text, "Types")
+	if !strings.Contains(functions, "Println") || !strings.Contains(functions, "Printf") {
+		t.Errorf("Go calls must be functions, got:\n%s", text)
+	}
+	if strings.Contains(types, "Println") || strings.Contains(types, "Printf") {
+		t.Errorf("Go calls must not be types, got:\n%s", text)
+	}
+}
+
+func dependencyKindLine(report, label string) string {
+	prefix := "  " + label + ": "
+	for _, line := range strings.Split(report, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			return line
+		}
+	}
+	return ""
 }
 
 func TestDependencyUsageGoAliasedImport(t *testing.T) {
@@ -2446,4 +2475,14 @@ func process(args EqArgs) {
 	if !strings.Contains(text, "args.Equal(a, b)") {
 		t.Errorf("expected field access replacement for function param, got: %s", text)
 	}
+}
+
+// closedAtEnd closes h when the test ends. Every Handler a test makes goes
+// through it: a parsed Handler holds a file watcher, and Linux allows only
+// 128 inotify instances per user, so leaked Handlers fail later tests with
+// "too many open files". Close is idempotent, so an explicit Close is fine too.
+func closedAtEnd(t testing.TB, h *Handler) *Handler {
+	t.Helper()
+	t.Cleanup(h.Close)
+	return h
 }

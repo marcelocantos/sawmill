@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	gitignore "github.com/go-git/go-git/v5/plumbing/format/gitignore"
 	tree_sitter "github.com/marcelocantos/sawmill/tscompat"
 
 	"github.com/marcelocantos/sawmill/forest"
@@ -115,7 +116,7 @@ func (h *Handler) handleExtractToEnv(args map[string]any) (string, bool, error) 
 		diffs = append(diffs, rewrite.UnifiedDiff(giChange.Path, giChange.Original, giChange.NewSource))
 	}
 
-	h.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Extracted %s → env var %s in %d file(s) (%d replacement(s)). Call apply to write.\n\n",
@@ -171,7 +172,9 @@ func stageEnvExample(root, key, value string) (*forest.FileChange, error) {
 }
 
 // stageGitignore builds a FileChange for <root>/.gitignore that ensures
-// `.env` is ignored. Returns nil if .env is already covered.
+// a file named `.env` is ignored. Returns nil when the existing patterns
+// already match that file the way Git would. A nearby pattern such as
+// `.env.*` or `.env/*` does not.
 func stageGitignore(root string) (*forest.FileChange, error) {
 	path := filepath.Join(root, ".gitignore")
 	existing, err := os.ReadFile(path)
@@ -180,11 +183,8 @@ func stageGitignore(root string) (*forest.FileChange, error) {
 	}
 
 	existingStr := string(existing)
-	for _, l := range strings.Split(existingStr, "\n") {
-		s := strings.TrimSpace(l)
-		if s == ".env" || s == ".env/*" || s == ".env.*" || s == "*.env" {
-			return nil, nil
-		}
+	if gitignoreCoversDotEnv(existingStr) {
+		return nil, nil
 	}
 
 	newContent := existingStr
@@ -198,6 +198,23 @@ func stageGitignore(root string) (*forest.FileChange, error) {
 		Original:  existing,
 		NewSource: []byte(newContent),
 	}, nil
+}
+
+// gitignoreCoversDotEnv reports whether content, read as a gitignore file,
+// ignores a file named .env in the repository root.
+func gitignoreCoversDotEnv(content string) bool {
+	var patterns []gitignore.Pattern
+	for _, line := range strings.Split(content, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "#") {
+			continue
+		}
+		patterns = append(patterns, gitignore.ParsePattern(s, nil))
+	}
+	if len(patterns) == 0 {
+		return false
+	}
+	return gitignore.NewMatcher(patterns).Match([]string{".env"}, false)
 }
 
 // findEnvKeyLine returns the line index (0-based) of a line starting with

@@ -1,5 +1,7 @@
 # Convergence Report
 
+> Snapshot of April 2026. Current architecture is CLAUDE.md. Current targets are bullseye.yaml. The target ids below were reused and do not name today's graph.
+
 **Evaluated**: 2026-04-07
 **Branch**: master
 **SHA**: 3feb133

@@ -70,7 +70,10 @@ func embedFiltered(ctx context.Context, s *store.Store, e embed.Embedder, filePa
 	// Filter to symbols whose stored hash doesn't match.
 	var todo []store.EmbedCandidate
 	for _, c := range cands {
-		got, _ := s.LookupEmbedding(c.SymbolID, modelID)
+		got, err := s.LookupEmbedding(c.SymbolID, modelID)
+		if err != nil {
+			return 0, fmt.Errorf("looking up embedding for symbol %d: %w", c.SymbolID, err)
+		}
 		if got == c.BodyHash {
 			continue
 		}

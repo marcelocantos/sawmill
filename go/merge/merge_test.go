@@ -13,10 +13,10 @@ import (
 )
 
 // fixtureCase loads base/ours/theirs from disk and asserts:
-//   - if expected.<ext> is present: Result.Merged is byte-equal AND
-//     Result.Conflicts is empty.
-//   - if expected.<ext> is absent: Result.Conflicts is non-empty AND
-//     the merged buffer contains a "<<<<<<<" marker.
+//   - wantClean: Result.Conflicts is empty AND Result.Merged equals
+//     the committed expected.<ext>. A missing golden fails the test.
+//   - otherwise: Result.Conflicts is non-empty AND the merged buffer
+//     contains each wantContains marker.
 type fixtureCase struct {
 	dir          string
 	ext          string
@@ -71,11 +71,9 @@ func runFixtureCase(t *testing.T, c fixtureCase, adapter adapters.LanguageAdapte
 			t.Fatalf("expected clean merge, got %d conflicts:\n%s", len(res.Conflicts), res.Merged)
 		}
 		expectedPath := filepath.Join(c.dir, "expected."+c.ext)
-		if _, err := os.Stat(expectedPath); err == nil {
-			expected := mustRead(t, expectedPath)
-			if !bytes.Equal(res.Merged, expected) {
-				t.Fatalf("merged output differs from expected.\n--- got ---\n%s\n--- want ---\n%s", res.Merged, expected)
-			}
+		expected := mustRead(t, expectedPath)
+		if !bytes.Equal(res.Merged, expected) {
+			t.Fatalf("merged output differs from expected.\n--- got ---\n%s\n--- want ---\n%s", res.Merged, expected)
 		}
 		return
 	}

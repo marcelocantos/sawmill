@@ -407,7 +407,7 @@ func TestHandleApplyMultiRootPRIntegration(t *testing.T) {
 		"main.py": "x = \"old\"\n",
 	})
 
-	h := NewHandler()
+	h := closedAtEnd(t, NewHandler())
 
 	diff := makeDiff("main.py", "x = \"old\"\n", "x = \"new\"\n")
 	bundles, _ := json.Marshal([]DiffBundle{

@@ -20,12 +20,22 @@ surface locally first. Enable with `git config core.hooksPath scripts/hooks`.
 
 Requires Go 1.26+.
 
+Every macOS binary built here is signed with Canticode's Developer ID under the
+fixed identifier `com.marcelocantos.sawmill` (`scripts/sign.sh`, called by
+`make build`), so macOS privacy grants survive a rebuild instead of being
+re-asked for each new ad hoc hash. Use the same identifier for any other
+local build or install path. A `signed ...` line means success; `could not
+sign` means the binary stayed ad hoc (missing identity; the build still
+succeeds). Release tarballs are built in CI (`.github/workflows/release.yml`),
+which has no certificate, so the Homebrew binary stays ad hoc until that
+changes.
+
 ## Project layout
 
 ```
 go/
   cmd/sawmill/main.go — CLI entry point (serve, version)
-  mcp/              — MCP server (66 tools)
+  mcp/              — MCP server (68 tools)
     server.go       — Per-session Handler + tool registration with mcp-go
     tools.go        — All tool handler implementations
     helpers.go      — Batch transform helpers, parameter editing
@@ -47,12 +57,13 @@ go/
 tapper/
   install.rb        — formula install stanza (tapper input)
   formula_includes.rb — formula service block (tapper input)
-homebrew/
-  io.sawmill.daemon.plist — Standalone launchd plist (unreferenced; its
-                      ProgramArguments path predates Apple Silicon)
+launchd/
+  com.marcelocantos.sawmill.plist — LaunchAgent template for the dev host
+  run-sawmill.sh   — Homebrew binary launcher for the shared MCP port
+  install.sh       — render, stop brew services, load the LaunchAgent
 docs/
-  design.md         — Architecture and design rationale
-  targets.md        — Convergence targets
+  design.md         — April 2026 design snapshot (current architecture is CLAUDE.md)
+bullseye.yaml       — Convergence targets
 agents-guide.md     — Reference for AI coding agents (embedded in binary)
 ```
 
@@ -63,6 +74,13 @@ on `127.0.0.1:8765` by default. Stdio-based MCP clients (Claude Code, etc.)
 connect through a transparent gateway such as mcpbridge, which translates
 stdio ↔ streamable HTTP without altering the protocol.
 
+On this development host, `launchd/install.sh` transfers the shared port
+from `brew services` to the hand-written LaunchAgent
+`com.marcelocantos.sawmill`, which launches the installed Homebrew binary.
+Restart it with `launchctl kickstart -k gui/$(id -u)/com.marcelocantos.sawmill`
+(or `svc restart sawmill` where the `svc` helper is installed). Keep tree
+builds on another address.
+
 Each MCP session must call `parse(path=...)` once to bind itself to a
 project root. The server lazily loads and shares a `CodebaseModel` per
 unique project root via `modelpool.Pool` — multiple sessions targeting
@@ -72,7 +90,9 @@ Each session gets its own per-session state (pending changes, backups)
 while sharing the underlying model.
 
 Each model ties together:
-- A `Forest` of `ParsedFile`s (Tree-sitter CSTs + original source bytes)
+- Source and symbols in SQLite, with trees parsed on demand through a
+  bounded LRU (100). A transient forest is built only for codegen and
+  similar tools
 - A `Store` (SQLite: file metadata, symbol index, recipes, conventions)
 - A `Watcher` for live incremental updates (fsnotify with debouncing),
   confined to the project root and to owned scope: symlinks are not
@@ -89,7 +109,7 @@ All transforms produce diff previews. Changes are only written on explicit
 - JavaScript code generation receives a `ctx` object with `fields()`,
   `methods()`, `addField()`, `addMethod()`, `addImport()`, etc.
 - Pure Go dependencies throughout: modernc.org/quickjs, modernc.org/sqlite,
-  fsnotify, go-tree-sitter
+  fsnotify, gotreesitter (via tscompat)
 
 ## Delivery
 

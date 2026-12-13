@@ -44,7 +44,7 @@ func TestUndoWorksAfterPartialApplyRenameFailure(t *testing.T) {
 	}
 
 	// Stage a content change to a.txt PLUS a rename that will fail.
-	h.pending = &PendingChanges{
+	h.phase.pending = &PendingChanges{
 		Changes: []forest.FileChange{
 			{Path: apath, Original: origA, NewSource: []byte("new-a\n")},
 		},

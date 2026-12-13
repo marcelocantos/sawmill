@@ -55,19 +55,32 @@ func directLoader(root string) (*model.CodebaseModel, func(), error) {
 	return m, func() { _ = m.Close() }, nil
 }
 
-// Handler holds the per-session state for a single MCP client: the active
-// codebase model, pending changes, and backups.
+// Handler holds the per-session state for a single MCP client.
 //
 // All exported methods are safe for concurrent use — the mu field serialises
-// access to model, pending, and lastBackups.
+// access to phase.
 type Handler struct {
-	mu          sync.Mutex
-	model       *model.CodebaseModel
-	pending     *PendingChanges
-	lastBackups *LastBackups
+	mu sync.Mutex
+	// phase is nil while unbound: before the first parse, and after Close.
+	phase *boundPhase
 
-	loader  ModelLoader
-	release func() // set when a model is loaded, cleared on Close
+	loader ModelLoader
+}
+
+// boundPhase is the session's state while a model is bound. The preview and
+// the undo manifest live inside it, so dropping the model drops them too.
+//
+// The live shapes are:
+//   - bound: pending and lastBackups nil (after parse);
+//   - preview: pending set (after a transform);
+//   - applied: lastBackups set (after apply);
+//   - preview over undo: both set (a transform after apply, or an apply
+//     whose content was written before a rename failed).
+type boundPhase struct {
+	model       *model.CodebaseModel
+	release     func()          // may be nil
+	pending     *PendingChanges // preview waiting for apply
+	lastBackups *LastBackups    // manifest of the last apply, for undo
 }
 
 // NewHandler creates a new Handler with the default direct loader. The model
@@ -89,19 +102,22 @@ func NewHandlerWithLoader(loader ModelLoader) *Handler {
 // CodebaseModel. The release callback (if non-nil) is invoked on Close.
 // Subsequent parse calls fall back to a direct loader.
 func NewHandlerWithModel(m *model.CodebaseModel, release func()) *Handler {
-	return &Handler{model: m, loader: directLoader, release: release}
+	h := &Handler{loader: directLoader}
+	if m != nil {
+		h.phase = &boundPhase{model: m, release: release}
+	}
+	return h
 }
 
-// Close releases any resources held by the handler. Safe to call multiple
-// times.
+// Close releases the model and drops the phase, with any preview and undo
+// manifest. Safe to call multiple times.
 func (h *Handler) Close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.release != nil {
-		h.release()
-		h.release = nil
+	if h.phase != nil && h.phase.release != nil {
+		h.phase.release()
 	}
-	h.model = nil
+	h.phase = nil
 }
 
 // Call dispatches an MCP tool call by name.

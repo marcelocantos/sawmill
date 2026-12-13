@@ -13,9 +13,14 @@ import (
 	"path/filepath"
 )
 
+// userHomeDir is os.UserHomeDir in production. Tests replace it so
+// NewApplyDir can be checked without assuming which environment
+// variable UserHomeDir reads on a given Go version.
+var userHomeDir = os.UserHomeDir
+
 // Base returns the sawmill data directory (~/.sawmill).
 func Base() string {
-	home, err := os.UserHomeDir()
+	home, err := userHomeDir()
 	if err != nil {
 		return ".sawmill"
 	}

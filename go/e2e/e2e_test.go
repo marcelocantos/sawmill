@@ -190,3 +190,44 @@ func TestE2ETransformApply(t *testing.T) {
 		t.Errorf("world should remain, got:\n%s", content)
 	}
 }
+
+// A disk edit must invalidate even a warmed rank cache through the watcher.
+func TestWatcherRefreshesCentralSymbols(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	p := filepath.Join(root, "lib.go")
+	// Keep both declarations and their IDs stable. Only the edge changes.
+	write := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte("package example\nfunc OldTarget(){}\nfunc NewTarget(){}\nfunc Caller(){"+name+"()}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("OldTarget")
+	c := dialClient(t, startServer(t))
+	callTool(t, c, "parse", map[string]any{"path": root})
+	if got := callTool(t, c, "search_code", map[string]any{"query": "OldTarget"}); !strings.Contains(got, "OldTarget") {
+		t.Fatalf("cold search: %s", got)
+	}
+	top := func() string { return callTool(t, c, "central_symbols", map[string]any{"limit": 1}) }
+	waitFor := func(name string) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			got := top()
+			if strings.Contains(got, name) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("waiting for %s, got %s", name, got)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if got := top(); strings.Contains(got, "OldTarget") {
+		t.Fatalf("parse blocked for initial ranks: %s", got)
+	}
+	waitFor("OldTarget")
+	write("NewTarget")
+	waitFor("NewTarget")
+}

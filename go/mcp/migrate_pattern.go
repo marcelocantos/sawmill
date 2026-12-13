@@ -130,7 +130,7 @@ func (h *Handler) handleMigratePattern(args map[string]any) (string, bool, error
 		return "Pattern not found in scope.", false, nil
 	}
 
-	h.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Migrated pattern in %d file(s) (%d rewrite(s); %d import(s) added, %d dropped). Call apply to write.\n\n",

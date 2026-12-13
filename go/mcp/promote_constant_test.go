@@ -161,7 +161,7 @@ func TestPromoteConstantIdempotent(t *testing.T) {
 	first := readFile(t, h, "main.py")
 
 	// Re-parse so the model sees the new file.
-	if _, isErr, _ := h.handleParse(map[string]any{"path": h.model.Root}); isErr {
+	if _, isErr, _ := h.handleParse(map[string]any{"path": h.phase.model.Root}); isErr {
 		t.Fatal("re-parse errored")
 	}
 

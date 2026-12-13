@@ -5,6 +5,8 @@
 **Date:** April 2026
 **Status:** Revised — two-tier transform model, orthogonal match/act
 
+> Snapshot of April 2026. Current architecture is CLAUDE.md. Current targets are bullseye.yaml.
+
 ## 1. Overview
 
 Sawmill is an MCP server that models a codebase as a forest of
@@ -894,11 +896,13 @@ Before applying changes, the platform can verify:
 3. **LSP check** — feed the modified source to the LSP and check
    for diagnostic errors. This catches type errors, missing
    imports, and other semantic issues.
-4. **Convention check** — does the result satisfy the project's
-   taught patterns and invariants?
+4. **Convention check** — convention checks are a separate tool
+   (`check_conventions`). `apply` does not run them and does not
+   block on them.
 
-Validation happens before `apply`, so the agent (and user) see
-any issues in the diff preview, not after files are written.
+Parse, structural, and LSP checks above are the design's pre-apply
+validation. They are not what `apply` does today: `apply` writes the
+pending diff, renames, and reindexes.
 
 ### 9.7 Change Decomposition
 

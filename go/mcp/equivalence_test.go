@@ -145,7 +145,7 @@ func TestEquivalencePersistsAcrossHandlers(t *testing.T) {
 	// Two handlers sharing the same store directory should see the same
 	// equivalences (the persistence story).
 	h1 := testHandler(t, map[string]string{"main.go": "package main\n"})
-	root := h1.model.Root
+	root := h1.phase.model.Root
 
 	if _, isErr, _ := h1.handleTeachEquivalence(map[string]any{
 		"name":          "shared",
@@ -157,7 +157,7 @@ func TestEquivalencePersistsAcrossHandlers(t *testing.T) {
 	h1.Close()
 
 	// Open a fresh handler at the same root.
-	h2 := NewHandler()
+	h2 := closedAtEnd(t, NewHandler())
 	if text, isErr, err := h2.handleParse(map[string]any{"path": root}); err != nil || isErr {
 		t.Fatalf("re-parse: err=%v isErr=%v text=%s", err, isErr, text)
 	}

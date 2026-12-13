@@ -551,17 +551,17 @@ for v in violations:
   (rustfmt, gofmt, etc.) on changed files. Useful for generated code,
   but adds latency.
 
-- **`path` scoping.** Most tools accept a `path` parameter that
-  limits the scope to a file or directory. Default is `"."` (current
-  directory). Use it to avoid touching unrelated files.
+- **`path` scoping.** Omit `path` to search the whole parsed tree.
+  A value is a substring of the stored file path, not a directory
+  walk.
 
 - **JS runtime is ES5.** The embedded QuickJS engine runs ES5
   JavaScript. Use `var`, not `let`/`const`. Use `function(){}`, not
   arrow functions.
 
-- **Conventions are checked on apply.** If you have taught
-  conventions via `teach_convention`, they are automatically verified
-  when `apply` runs. Violations block the apply.
+- **Conventions are a separate tool.** JavaScript checks you run
+  with `check_conventions`. `apply` does not run them and does not
+  block on them.
 
 - **Recipes persist across sessions.** Taught recipes and conventions
   are stored in SQLite and survive server restarts. Use `list_recipes`

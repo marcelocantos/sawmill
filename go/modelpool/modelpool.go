@@ -8,6 +8,7 @@
 package modelpool
 
 import (
+	"errors"
 	"log"
 	"sync"
 	"time"
@@ -41,6 +42,9 @@ func (p *Pool) Get(root string) (*model.CodebaseModel, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.entries == nil {
+		return nil, errors.New("model pool is closed")
+	}
 	if e, ok := p.entries[root]; ok {
 		e.refs++
 		if e.timer != nil {
@@ -60,17 +64,18 @@ func (p *Pool) Get(root string) (*model.CodebaseModel, error) {
 
 // Release decrements the reference count for root. When it reaches zero, an
 // idle timer starts; if no new borrower arrives before it fires, the model
-// is closed and removed from the pool.
+// is closed and removed from the pool. A Release when refs is already zero
+// does not move refs below zero and does not arm another timer.
 func (p *Pool) Release(root string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	e, ok := p.entries[root]
-	if !ok {
+	if !ok || e.refs <= 0 {
 		return
 	}
 	e.refs--
-	if e.refs <= 0 {
+	if e.refs == 0 {
 		e.timer = time.AfterFunc(idleEvictionTimeout, func() {
 			p.mu.Lock()
 			defer p.mu.Unlock()
@@ -86,12 +91,21 @@ func (p *Pool) Release(root string) {
 // CloseAll closes every model in the pool immediately.
 func (p *Pool) CloseAll() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, e := range p.entries {
+	entries := p.entries
+	p.entries = nil
+	p.mu.Unlock()
+	// launchd gives the entire daemon ten seconds. A slow root must not
+	// keep other models from cancelling rank scans and closing their WALs.
+	var closing sync.WaitGroup
+	for root, e := range entries {
 		if e.timer != nil {
 			e.timer.Stop()
 		}
-		e.model.Close()
+		closing.Go(func() {
+			if err := e.model.Close(); err != nil {
+				log.Printf("sawmill: closing %s: %v", root, err)
+			}
+		})
 	}
-	p.entries = nil
+	closing.Wait()
 }

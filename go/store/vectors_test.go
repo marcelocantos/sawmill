@@ -93,7 +93,17 @@ func TestVectorLookupFreshness(t *testing.T) {
 	if got, _ := s.LookupEmbedding(symID, "other-model"); got != "" {
 		t.Errorf("LookupEmbedding for other model: got %q, want empty", got)
 	}
-	if got, _ := s.LookupEmbedding(symID+999, "mock"); got != "" {
-		t.Errorf("LookupEmbedding for missing symbol: got %q, want empty", got)
+	if got, err := s.LookupEmbedding(symID+999, "mock"); err != nil || got != "" {
+		t.Errorf("LookupEmbedding for missing symbol: got %q err %v, want empty nil", got, err)
+	}
+}
+
+func TestLookupEmbeddingQueryError(t *testing.T) {
+	s := openTestStore(t)
+	if _, err := s.db.Exec(`DROP TABLE symbol_vecs`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LookupEmbedding(1, "mock"); err == nil {
+		t.Fatal("LookupEmbedding returned nil error after symbol_vecs was dropped")
 	}
 }

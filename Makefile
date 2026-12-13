@@ -9,6 +9,7 @@ export GOWORK = off
 
 build:
 	cd go && go build -ldflags="-s -w -X main.version=dev" -o ../bin/sawmill ./cmd/sawmill
+	./scripts/sign.sh com.marcelocantos.sawmill bin/sawmill
 
 # Mirror CI's exact invocation (.github/workflows/go.yml) so failures
 # surface locally before a push, not on the PR.
@@ -25,7 +26,7 @@ release-tap:
 
 bullseye:
 	@cd go && go build ./... && echo "✅ build"
-	@cd go && go test ./... -count=1 -race 2>&1 | tail -1 && echo "✅ tests"
+	@bash -o pipefail -c 'cd go && go test ./... -count=1 -race 2>&1 | tail -1' && echo "✅ tests"
 	@dirty=$$(git status --porcelain | grep -vE 'bullseye\.yaml$$' || true); \
 	if [ -z "$$dirty" ]; then echo "✓ working tree clean"; \
 	else \

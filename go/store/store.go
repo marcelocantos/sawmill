@@ -6,10 +6,13 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -94,12 +97,32 @@ type Convention struct {
 
 // Store is a SQLite-backed persistence layer for codebase metadata.
 type Store struct {
-	db *sql.DB
+	db    *sql.DB
+	ranks rankCache
+	// abortAfterFile is a test seam. IndexFile calls it after the file row
+	// is written and before symbols. A non-nil error rolls that transaction
+	// back. Production leaves it nil.
+	abortAfterFile func() error
 }
+
+// sqlExec is the subset of *sql.DB and *sql.Tx that the file index writes use.
+type sqlExec interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	Prepare(query string) (*sql.Stmt, error)
+}
+
+// Apply connection-local settings on every new or replacement connection.
+const storePragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-16000)&_pragma=mmap_size(268435456)"
 
 // Open opens or creates the store at the given path.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: storePragmas}
+	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, fmt.Errorf("opening store at %s: %w", path, err)
 	}
@@ -113,10 +136,11 @@ func Open(path string) (*Store, error) {
 
 // OpenInMemory opens an in-memory store (for testing).
 func OpenInMemory() (*Store, error) {
-	db, err := sql.Open("sqlite", ":memory:")
+	db, err := sql.Open("sqlite", ":memory:?"+storePragmas)
 	if err != nil {
 		return nil, fmt.Errorf("opening in-memory store: %w", err)
 	}
+	db.SetMaxOpenConns(1) // Each :memory: connection has a separate database.
 	s := &Store{db: db}
 	if err := s.init(); err != nil {
 		db.Close()
@@ -127,15 +151,16 @@ func OpenInMemory() (*Store, error) {
 
 // Close closes the underlying database connection.
 func (s *Store) Close() error {
+	s.ranks.stop()
+	<-s.ranks.done
 	return s.db.Close()
 }
 
 func (s *Store) init() error {
 	_, err := s.db.Exec(`
 		PRAGMA journal_mode=WAL;
-		PRAGMA foreign_keys=ON;
-		PRAGMA cache_size=-16000;
-		PRAGMA mmap_size=268435456;
+
+		CREATE TABLE IF NOT EXISTS project_root (path TEXT PRIMARY KEY);
 
 		CREATE TABLE IF NOT EXISTS files (
 			path TEXT PRIMARY KEY,
@@ -339,6 +364,10 @@ func (s *Store) init() error {
 	if err != nil {
 		return fmt.Errorf("initialising store schema: %w", err)
 	}
+	s.ranks.ctx, s.ranks.stop = context.WithCancel(context.Background())
+	s.ranks.changed = make(chan struct{}, 1)
+	s.ranks.done = make(chan struct{})
+	go s.rankLoop()
 	return nil
 }
 
@@ -375,6 +404,13 @@ func (s *Store) columns(table string) (map[string]bool, error) {
 	return cols, rows.Err()
 }
 
+// RecordRoot preserves the identity of empty projects for cache expiry.
+// Older stores can only recover it from a tracked file.
+func (s *Store) RecordRoot(path string) error {
+	_, err := s.db.Exec("INSERT OR IGNORE INTO project_root(path) VALUES (?)", path)
+	return err
+}
+
 // --- Files ---
 
 // CheckFile checks if a file is cached and up-to-date. Returns the stored
@@ -400,11 +436,15 @@ func (s *Store) CheckFile(path string, mtime time.Time) (string, error) {
 // scope, callers should pass nil source — it will be re-read from disk via
 // the FileAccessor on demand.
 func (s *Store) UpsertFile(path, language string, mtime time.Time, contentHash string, source []byte, scope string) error {
+	return upsertFile(s.db, path, language, mtime, contentHash, source, scope)
+}
+
+func upsertFile(ex sqlExec, path, language string, mtime time.Time, contentHash string, source []byte, scope string) error {
 	if scope == "" {
 		scope = "owned"
 	}
 	secs, nanos := splitMtime(mtime)
-	_, err := s.db.Exec(
+	_, err := ex.Exec(
 		`INSERT INTO files (path, language, mtime_secs, mtime_nanos, content_hash, source, scope)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(path) DO UPDATE SET
@@ -420,6 +460,40 @@ func (s *Store) UpsertFile(path, language string, mtime time.Time, contentHash s
 		return fmt.Errorf("upserting file %s: %w", path, err)
 	}
 	return nil
+}
+
+// TestingAbortAfterFile installs a hook for tests. IndexFile calls it after
+// the file row is written and before symbols; a non-nil error rolls the
+// file transaction back. Pass nil to clear the hook.
+func (s *Store) TestingAbortAfterFile(fn func() error) {
+	s.abortAfterFile = fn
+}
+
+// IndexFile writes the file row, its symbols, the FTS rows, and its refs in
+// one transaction. A crash before commit leaves none of them.
+func (s *Store) IndexFile(path, language string, mtime time.Time, contentHash string, source []byte, scope string, symbols []SymbolRecord, edges []EdgeRecord) error {
+	defer s.graphChanged()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("beginning file index: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	if err := upsertFile(tx, path, language, mtime, contentHash, source, scope); err != nil {
+		return err
+	}
+	if s.abortAfterFile != nil {
+		if err := s.abortAfterFile(); err != nil {
+			return err
+		}
+	}
+	if err := writeSymbols(tx, path, symbols); err != nil {
+		return err
+	}
+	if err := writeRefs(tx, path, edges); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // FileScope returns the stored scope for a file ("owned", "library", or
@@ -504,6 +578,7 @@ func (s *Store) FileCount() (int, error) {
 
 // RemoveFile removes a file and its symbols (via ON DELETE CASCADE).
 func (s *Store) RemoveFile(path string) error {
+	defer s.graphChanged()
 	_, err := s.db.Exec("DELETE FROM files WHERE path = ?", path)
 	if err != nil {
 		return fmt.Errorf("removing file %s: %w", path, err)
@@ -562,25 +637,32 @@ func (s *Store) TrackedFilesWithMeta() ([]TrackedFileRecord, error) {
 // index in sync. The FTS rowid is aligned with symbols.id so search results
 // can be joined back to symbol rows cheaply.
 func (s *Store) UpdateSymbols(filePath string, symbols []SymbolRecord) error {
+	defer s.graphChanged()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("beginning transaction: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck
+	if err := writeSymbols(tx, filePath, symbols); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func writeSymbols(ex sqlExec, filePath string, symbols []SymbolRecord) error {
 	// Delete FTS rows for this file's symbols BEFORE the symbols themselves —
 	// the symbols.id values are needed to identify the matching FTS rowids.
-	if _, err := tx.Exec(
+	if _, err := ex.Exec(
 		`DELETE FROM symbols_fts WHERE rowid IN (SELECT id FROM symbols WHERE file_path = ?)`,
 		filePath,
 	); err != nil {
 		return fmt.Errorf("clearing FTS for %s: %w", filePath, err)
 	}
-	if _, err := tx.Exec("DELETE FROM symbols WHERE file_path = ?", filePath); err != nil {
+	if _, err := ex.Exec("DELETE FROM symbols WHERE file_path = ?", filePath); err != nil {
 		return fmt.Errorf("clearing symbols for %s: %w", filePath, err)
 	}
 
-	insertSym, err := tx.Prepare(
+	insertSym, err := ex.Prepare(
 		`INSERT INTO symbols
 		 (name, kind, file_path, start_line, start_col, end_line, end_col, start_byte, end_byte, evidence)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -590,7 +672,7 @@ func (s *Store) UpdateSymbols(filePath string, symbols []SymbolRecord) error {
 	}
 	defer insertSym.Close()
 
-	insertFTS, err := tx.Prepare(
+	insertFTS, err := ex.Prepare(
 		`INSERT INTO symbols_fts (rowid, name, signature, doc, kind, file_path)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
 	)
@@ -623,8 +705,7 @@ func (s *Store) UpdateSymbols(filePath string, symbols []SymbolRecord) error {
 			return fmt.Errorf("inserting FTS row for %q in %s: %w", sym.Name, filePath, err)
 		}
 	}
-
-	return tx.Commit()
+	return nil
 }
 
 // UpdateRefs clears and re-inserts the outgoing references for filePath.
@@ -632,18 +713,25 @@ func (s *Store) UpdateSymbols(filePath string, symbols []SymbolRecord) error {
 // function and method symbols; edges originating outside any function (e.g.
 // top-level imports) carry a NULL src_symbol_id.
 func (s *Store) UpdateRefs(filePath string, edges []EdgeRecord) error {
+	defer s.graphChanged()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("beginning ref transaction: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck
+	if err := writeRefs(tx, filePath, edges); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
-	if _, err := tx.Exec(`DELETE FROM symbol_refs WHERE src_file_path = ?`, filePath); err != nil {
+func writeRefs(ex sqlExec, filePath string, edges []EdgeRecord) error {
+	if _, err := ex.Exec(`DELETE FROM symbol_refs WHERE src_file_path = ?`, filePath); err != nil {
 		return fmt.Errorf("clearing refs for %s: %w", filePath, err)
 	}
 
 	if len(edges) == 0 {
-		return tx.Commit()
+		return nil
 	}
 
 	// Load enclosing-candidate symbols once per file. Sorted by extent ASC so
@@ -653,7 +741,7 @@ func (s *Store) UpdateRefs(filePath string, edges []EdgeRecord) error {
 		startByte int
 		endByte   int
 	}
-	rows, err := tx.Query(
+	rows, err := ex.Query(
 		`SELECT id, start_byte, end_byte
 		   FROM symbols
 		  WHERE file_path = ? AND kind IN ('function','method')
@@ -674,7 +762,7 @@ func (s *Store) UpdateRefs(filePath string, edges []EdgeRecord) error {
 	}
 	rows.Close()
 
-	stmt, err := tx.Prepare(`INSERT INTO symbol_refs
+	stmt, err := ex.Prepare(`INSERT INTO symbol_refs
 		(src_symbol_id, src_file_path, dst_name, kind, start_byte, end_byte, start_line, start_col)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
@@ -697,8 +785,7 @@ func (s *Store) UpdateRefs(filePath string, edges []EdgeRecord) error {
 			return fmt.Errorf("inserting ref (%s -> %s) for %s: %w", e.Kind, e.DstName, filePath, err)
 		}
 	}
-
-	return tx.Commit()
+	return nil
 }
 
 // ExpandForward returns the edges leaving any symbol that matches the given
@@ -792,6 +879,8 @@ func (s *Store) SearchCode(query, kind, pathGlob string, limit int) ([]SearchHit
 	if limit <= 0 {
 		limit = 50
 	}
+	key := s.pinRanks()
+	defer rankQueries.Delete(key)
 	q := strings.Builder{}
 	// Combined ranking: BM25 (lower is better) minus a small importance
 	// premium (higher is better), so PageRank only matters as a tie-breaker
@@ -802,11 +891,11 @@ func (s *Store) SearchCode(query, kind, pathGlob string, limit int) ([]SearchHit
 		       s.start_line, s.start_col, s.end_line, s.end_col,
 		       s.start_byte, s.end_byte,
 		       fts.signature, fts.doc,
-		       bm25(symbols_fts) - ? * s.importance AS rank
+		       bm25(symbols_fts) - ? * sawmill_rank(?, s.id) AS rank
 		  FROM symbols_fts fts
 		  JOIN symbols s ON s.id = fts.rowid
 		 WHERE symbols_fts MATCH ?`)
-	args := []any{importanceWeight, expandFTSQuery(query)}
+	args := []any{importanceWeight, key, expandFTSQuery(query)}
 	if kind != "" {
 		q.WriteString(" AND s.kind = ?")
 		args = append(args, kind)
@@ -931,8 +1020,11 @@ func (s *Store) FindSymbols(name string, kind string) ([]SymbolRecord, error) {
 		}
 	} else {
 		if kind != "" {
+			// Without statistics SQLite chooses the low-selectivity kind index
+			// and reads every function for a single exact-name lookup.
 			sqlStr = `SELECT name, kind, file_path, start_line, start_col, end_line, end_col,
-					  start_byte, end_byte FROM symbols WHERE name = ? AND kind = ?`
+                      start_byte, end_byte FROM symbols INDEXED BY idx_symbols_name
+                      WHERE name = ? AND kind = ?`
 			args = []any{queryName, kind}
 		} else {
 			sqlStr = `SELECT name, kind, file_path, start_line, start_col, end_line, end_col,

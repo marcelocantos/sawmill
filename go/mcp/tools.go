@@ -18,6 +18,7 @@ import (
 	tree_sitter "github.com/marcelocantos/sawmill/tscompat"
 
 	"github.com/marcelocantos/sawmill/adapters"
+	"github.com/marcelocantos/sawmill/bisect"
 	"github.com/marcelocantos/sawmill/codegen"
 	"github.com/marcelocantos/sawmill/exemplar"
 	"github.com/marcelocantos/sawmill/forest"
@@ -27,7 +28,6 @@ import (
 	"github.com/marcelocantos/sawmill/lspclient"
 	"github.com/marcelocantos/sawmill/merge"
 	"github.com/marcelocantos/sawmill/model"
-	"github.com/marcelocantos/sawmill/bisect"
 	"github.com/marcelocantos/sawmill/rewrite"
 	"github.com/marcelocantos/sawmill/semdiff"
 	"github.com/marcelocantos/sawmill/store"
@@ -86,10 +86,10 @@ func ptr(s string) *string {
 
 // requireModel returns the active model or an error if parse has not been called.
 func (h *Handler) requireModel() (*model.CodebaseModel, error) {
-	if h.model == nil {
+	if h.phase == nil {
 		return nil, fmt.Errorf("no codebase loaded — call parse first")
 	}
-	return h.model, nil
+	return h.phase.model, nil
 }
 
 // ---- parse ----------------------------------------------------------------
@@ -100,7 +100,7 @@ func (h *Handler) handleParse(args map[string]any) (string, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if path == "" && h.model != nil {
+	if path == "" && h.phase != nil {
 		// No path and model already loaded — re-use it, the watcher keeps
 		// the underlying state in sync.
 	} else {
@@ -109,13 +109,10 @@ func (h *Handler) handleParse(args map[string]any) (string, bool, error) {
 		}
 		// Switch (or first-time) load. Release any previously-borrowed model
 		// before acquiring the new one.
-		if h.release != nil {
-			h.release()
-			h.release = nil
+		if h.phase != nil && h.phase.release != nil {
+			h.phase.release()
 		}
-		h.model = nil
-		h.pending = nil
-		h.lastBackups = nil
+		h.phase = nil
 
 		loader := h.loader
 		if loader == nil {
@@ -125,16 +122,16 @@ func (h *Handler) handleParse(args map[string]any) (string, bool, error) {
 		if err != nil {
 			return fmt.Sprintf("parsing %q: %v", path, err), true, nil
 		}
-		h.model = m
-		h.release = release
+		h.phase = &boundPhase{model: m, release: release}
 	}
+	m := h.phase.model
 
 	// Build summary from the store (avoids ForestSnapshot).
-	fileCount, err := h.model.Store.FileCount()
+	fileCount, err := m.Store.FileCount()
 	if err != nil {
 		return fmt.Sprintf("counting files: %v", err), true, nil
 	}
-	extSummary, err := h.model.Store.LanguageSummary()
+	extSummary, err := m.Store.LanguageSummary()
 	if err != nil {
 		return fmt.Sprintf("language summary: %v", err), true, nil
 	}
@@ -150,7 +147,7 @@ func (h *Handler) handleParse(args map[string]any) (string, bool, error) {
 		summary[lang] += count
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Parsed %d file(s) in %s\n", fileCount, h.model.Root)
+	fmt.Fprintf(&sb, "Parsed %d file(s) in %s\n", fileCount, m.Root)
 	for lang, count := range summary {
 		fmt.Fprintf(&sb, "  %s: %d\n", lang, count)
 	}
@@ -248,7 +245,7 @@ func (h *Handler) handleRename(args map[string]any) (string, bool, error) {
 		return fmt.Sprintf("No occurrences of %q found.", from), false, nil
 	}
 
-	h.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Renamed %q → %q in %d file(s). Call apply to write changes.\n\n", from, to, len(changes))
@@ -917,7 +914,7 @@ func (h *Handler) handleTransform(args map[string]any) (string, bool, error) {
 		return "No matches found; no changes made.", false, nil
 	}
 
-	h.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Transform produced changes in %d file(s). Call apply to write.\n\n", len(changes))
@@ -1070,7 +1067,7 @@ func (h *Handler) handleTransformBatch(args map[string]any) (string, bool, error
 		return "No matches found; no changes made.", false, nil
 	}
 
-	h.pending = &PendingChanges{Changes: allChanges, Diffs: allDiffs}
+	h.phase.pending = &PendingChanges{Changes: allChanges, Diffs: allDiffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Batch transform produced changes in %d file(s). Call apply to write.\n\n", len(allChanges))
@@ -1256,7 +1253,7 @@ func (h *Handler) handleCodegen(args map[string]any) (string, bool, error) {
 		diffs = append(diffs, rewrite.UnifiedDiff(c.Path, c.Original, c.NewSource))
 	}
 
-	h.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Codegen produced changes in %d file(s). Call apply to write.\n", len(changes))
@@ -1282,37 +1279,39 @@ func (h *Handler) handleApply(args map[string]any) (string, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if h.pending == nil || (len(h.pending.Changes) == 0 && len(h.pending.Renames) == 0) {
+	// A closed or unbound handler has no phase, so no preview to apply.
+	p := h.phase
+	if p == nil || p.pending == nil || (len(p.pending.Changes) == 0 && len(p.pending.Renames) == 0) {
 		return "No pending changes to apply.", false, nil
 	}
 
-	totalPending := len(h.pending.Changes) + len(h.pending.Renames)
+	totalPending := len(p.pending.Changes) + len(p.pending.Renames)
 	if !confirm {
 		return fmt.Sprintf("Pending %d change(s). Set confirm=true to apply.", totalPending), false, nil
 	}
 
 	// Serialise the whole apply against sibling sessions sharing this model.
-	h.model.LockApply()
-	defer h.model.UnlockApply()
+	p.model.LockApply()
+	defer p.model.UnlockApply()
 
 	// Each apply's undo record supersedes the previous one; drop any stale
 	// manifest up front so a rename-only apply (which produces no content
 	// backups) can't leave an earlier apply's manifest wired to undo.
-	h.lastBackups = nil
+	p.lastBackups = nil
 
-	if len(h.pending.Changes) > 0 {
-		manifest, err := forest.ApplyWithBackup(h.model.Root, h.pending.Changes)
+	if len(p.pending.Changes) > 0 {
+		manifest, err := forest.ApplyWithBackup(p.model.Root, p.pending.Changes)
 		if err != nil {
 			return fmt.Sprintf("applying changes: %v", err), true, nil
 		}
 		// Record the undo manifest immediately — before the rename loop below,
 		// which can fail — so a rename failure still leaves undo able to revert
 		// the content changes already written to disk.
-		h.lastBackups = &LastBackups{Manifest: manifest}
+		p.lastBackups = &LastBackups{Manifest: manifest}
 	}
 
 	// Perform file renames.
-	for _, r := range h.pending.Renames {
+	for _, r := range p.pending.Renames {
 		if err := os.MkdirAll(filepath.Dir(r.To), 0o755); err != nil {
 			return fmt.Sprintf("creating directory for %s: %v", r.To, err), true, nil
 		}
@@ -1324,18 +1323,18 @@ func (h *Handler) handleApply(args map[string]any) (string, bool, error) {
 	// Re-parse changed files synchronously so the next preview in this
 	// session sees the just-written content instead of racing the watcher.
 	var changedPaths []string
-	for _, c := range h.pending.Changes {
+	for _, c := range p.pending.Changes {
 		changedPaths = append(changedPaths, c.Path)
 	}
-	for _, r := range h.pending.Renames {
+	for _, r := range p.pending.Renames {
 		changedPaths = append(changedPaths, r.To)
 	}
 
 	applied := totalPending
-	h.pending = nil
+	p.pending = nil
 
 	if len(changedPaths) > 0 {
-		h.model.ReindexNow(changedPaths)
+		p.model.ReindexNow(changedPaths)
 	}
 
 	return fmt.Sprintf("Applied %d change(s). Backups created. Call undo to revert.", applied), false, nil
@@ -1347,16 +1346,17 @@ func (h *Handler) handleUndo(_ map[string]any) (string, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if h.lastBackups == nil || h.lastBackups.Manifest == nil || len(h.lastBackups.Manifest.Entries) == 0 {
+	p := h.phase
+	if p == nil || p.lastBackups == nil || p.lastBackups.Manifest == nil || len(p.lastBackups.Manifest.Entries) == 0 {
 		return "No backups available to restore.", false, nil
 	}
 
-	restored, err := forest.UndoFromBackups(h.lastBackups.Manifest)
+	restored, err := forest.UndoFromBackups(p.lastBackups.Manifest)
 	if err != nil {
 		return fmt.Sprintf("undoing changes: %v", err), true, nil
 	}
 
-	h.lastBackups = nil
+	p.lastBackups = nil
 	return fmt.Sprintf("Restored %d file(s) from backup.", restored), false, nil
 }
 
@@ -1477,7 +1477,7 @@ func (h *Handler) handleInstantiate(args map[string]any) (string, bool, error) {
 		return "Recipe produced no changes.", false, nil
 	}
 
-	h.pending = &PendingChanges{Changes: allChanges, Diffs: allDiffs}
+	h.phase.pending = &PendingChanges{Changes: allChanges, Diffs: allDiffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Recipe %q produced changes in %d file(s). Call apply to write.\n\n", recipeName, len(allChanges))
@@ -2027,7 +2027,7 @@ func (h *Handler) handleAddParameter(args map[string]any) (string, bool, error) 
 		return fmt.Sprintf("Function %q not found.", funcName), false, nil
 	}
 
-	h.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Added parameter %q to %q in %d file(s). Call apply to write.\n\n", paramName, funcName, len(changes))
@@ -2098,7 +2098,7 @@ func (h *Handler) handleRemoveParameter(args map[string]any) (string, bool, erro
 		return fmt.Sprintf("Parameter %q not found in function %q.", paramName, funcName), false, nil
 	}
 
-	h.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Removed parameter %q from %q in %d file(s). Call apply to write.\n\n", paramName, funcName, len(changes))
@@ -2264,7 +2264,7 @@ func (h *Handler) handleRenameFile(args map[string]any) (string, bool, error) {
 
 	renames := []FileRename{{From: absFrom, To: absTo}}
 
-	h.pending = &PendingChanges{
+	h.phase.pending = &PendingChanges{
 		Changes: changes,
 		Diffs:   diffs,
 		Renames: renames,
@@ -2401,7 +2401,7 @@ func (h *Handler) handleCloneAndAdapt(args map[string]any) (string, bool, error)
 		return err.Error(), true, nil
 	}
 
-	h.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Cloned and adapted into %s. Call apply to write.\n", targetAcc.Path())
@@ -3227,7 +3227,7 @@ func depCollectQualifiedAccess(
 
 			su, ok := symbolUsage[symbolName]
 			if !ok {
-				su = &depSymbolUsage{Name: symbolName, Kind: depInferSymbolKind(symbolName)}
+				su = &depSymbolUsage{Name: symbolName, Kind: depInferSymbolKind(symbolName, node)}
 				symbolUsage[symbolName] = su
 			}
 			su.Sites = append(su.Sites, depSite{File: file.Path, Line: line})
@@ -3303,10 +3303,14 @@ func depNoteDirectImport(file *forest.ParsedFile, symbolUsage map[string]*depSym
 	su.Sites = append(su.Sites, depSite{File: file.Path, Line: 0})
 }
 
-// depInferSymbolKind heuristically classifies a symbol name:
-//   - Starts with uppercase → "type" (Go exported type convention)
-//   - Otherwise → "function"
-func depInferSymbolKind(name string) string {
+// depInferSymbolKind classifies an imported name from how it is used.
+// A selector that is the callee of a call is a function even when Go's
+// export convention capitalises it (fmt.Println). A remaining capitalised
+// name is reported as a type; anything else is a function.
+func depInferSymbolKind(name string, field tree_sitter.Node) string {
+	if selectorIsCall(field) {
+		return "function"
+	}
 	if len(name) > 0 {
 		ch := name[0]
 		if ch >= 'A' && ch <= 'Z' {
@@ -3314,6 +3318,24 @@ func depInferSymbolKind(name string) string {
 		}
 	}
 	return "function"
+}
+
+// selectorIsCall reports whether field's selector is the function of a
+// call_expression. field is the captured member name, not the call.
+func selectorIsCall(field tree_sitter.Node) bool {
+	sel := field.Parent()
+	if sel == nil {
+		return false
+	}
+	parent := sel.Parent()
+	if parent == nil || parent.Kind() != "call_expression" {
+		return false
+	}
+	fn := parent.ChildByFieldName("function")
+	if fn == nil {
+		return false
+	}
+	return fn.StartByte() == sel.StartByte() && fn.EndByte() == sel.EndByte()
 }
 
 // depCollectPublicExposure scans exported top-level functions/types in file for
@@ -3498,7 +3520,7 @@ func (h *Handler) handleAddField(args map[string]any) (string, bool, error) {
 		return fmt.Sprintf("Type %q not found.", typeName), false, nil
 	}
 
-	h.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Added field %q to %q in %d file(s). Call apply to write.\n\n", fieldName, typeName, len(changes))
@@ -3581,7 +3603,7 @@ func (h *Handler) handleMigrateType(args map[string]any) (string, bool, error) {
 		return fmt.Sprintf("Type %q not found or no rules matched.", typeName), false, nil
 	}
 
-	h.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Migrated type %q in %d file(s). Call apply to write.\n\n", typeName, len(changes))
@@ -4609,7 +4631,7 @@ func (h *Handler) handleApplyEquivalence(args map[string]any) (string, bool, err
 		return fmt.Sprintf("Equivalence %q (%s) had no matches.", name, direction), false, nil
 	}
 
-	h.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
 	derivedNote := ""

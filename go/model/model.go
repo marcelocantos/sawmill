@@ -90,7 +90,11 @@ type CodebaseModel struct {
 	// done signals the manager goroutine to exit.
 	done chan struct{}
 	// stopped is closed when the manager goroutine exits.
-	stopped chan struct{}
+	stopped    chan struct{}
+	storeLease *os.File
+	// closeOnce runs shutdown once. A second Close returns closeErr.
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // LockApply acquires the model-wide apply lock. Callers (MCP apply handlers)
@@ -123,16 +127,25 @@ func Load(root string) (*CodebaseModel, error) {
 		return nil, err
 	}
 
-	storeDir := paths.StoreDir(absRoot)
-	if err := os.MkdirAll(storeDir, 0o755); err != nil {
-		return nil, fmt.Errorf("creating %s: %w", storeDir, err)
+	lease, err := paths.HoldStore(paths.StoreDir(absRoot))
+	if err != nil {
+		return nil, fmt.Errorf("holding store: %w", err)
 	}
+	defer func() {
+		if lease != nil {
+			lease.Close()
+		}
+	}()
 
 	s, err := store.Open(paths.StorePath(absRoot))
 	if err != nil {
 		return nil, err
 	}
 
+	if err := s.RecordRoot(absRoot); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("recording project root: %w", err)
+	}
 	classifier, err := scope.New(absRoot)
 	if err != nil {
 		s.Close()
@@ -143,10 +156,7 @@ func Load(root string) (*CodebaseModel, error) {
 		s.Close()
 		return nil, err
 	}
-	if err := s.RecomputeImportance(); err != nil {
-		s.Close()
-		return nil, fmt.Errorf("computing importance: %w", err)
-	}
+	s.ScheduleImportance()
 
 	// Optional semantic-search tier. Configured via SAWMILL_EMBED_MODEL env;
 	// nil if unset — the store and graph tiers carry on regardless.
@@ -186,6 +196,7 @@ func Load(root string) (*CodebaseModel, error) {
 
 	m := &CodebaseModel{
 		Root:        absRoot,
+		storeLease:  lease,
 		Store:       s,
 		LSP:         lspclient.NewPool(),
 		Cache:       forest.NewTreeCache(forest.DefaultCacheSize),
@@ -215,6 +226,7 @@ func Load(root string) (*CodebaseModel, error) {
 		m.runSummariserBackground(summCfg)
 	}
 
+	lease = nil // Ownership passed to the model.
 	go m.runManager()
 	return m, nil
 }
@@ -272,56 +284,54 @@ func LoadEphemeral(root string) (*CodebaseModel, error) {
 			stored = nil
 		}
 		ext := strings.TrimPrefix(filepath.Ext(file.Path), ".")
-		// Ephemeral models still need files rows so the symbols FK is satisfied.
-		// Use a zero mtime + empty hash; nothing depends on either for the
-		// in-memory case.
-		if err := s.UpsertFile(file.Path, ext, time.Time{}, "", stored, fileScope.String()); err != nil {
-			s.Close()
-			return nil, fmt.Errorf("upserting file %s: %w", file.Path, err)
-		}
+		// Zero mtime and an empty hash: ephemeral models are not reloaded,
+		// and the file row still has to exist in the same transaction as the
+		// symbols so the symbols FK is satisfied.
 		symbols := index.ExtractSymbolsFromPartsMode(file.OriginalSource, file.Tree, file.Adapter, file.Path, mode)
 		records := symbolsToRecords(symbols, file.Path, file.OriginalSource)
-		if err := s.UpdateSymbols(file.Path, records); err != nil {
+		edges := index.ExtractEdgesFromParts(file.OriginalSource, file.Tree, file.Adapter, mode)
+		if err := s.IndexFile(file.Path, ext, time.Time{}, "", stored, fileScope.String(), records, edgesToRecords(edges)); err != nil {
 			s.Close()
 			return nil, fmt.Errorf("indexing %s: %w", file.Path, err)
-		}
-		edges := index.ExtractEdgesFromParts(file.OriginalSource, file.Tree, file.Adapter, mode)
-		if err := s.UpdateRefs(file.Path, edgesToRecords(edges)); err != nil {
-			s.Close()
-			return nil, fmt.Errorf("indexing refs %s: %w", file.Path, err)
 		}
 	}
 
 	// One PageRank pass after batch indexing rather than per-file — same result,
 	// orders of magnitude less work on a fresh load.
 	if err := s.RecomputeImportance(); err != nil {
-		s.Close()
-		return nil, fmt.Errorf("computing importance: %w", err)
+		log.Printf("sawmill: initial ranking failed for %s, continuing without ranks: %v", absRoot, err)
 	}
 
 	return &CodebaseModel{Root: absRoot, Store: s, LSP: lspclient.NewPool(), Cache: forest.NewTreeCache(forest.DefaultCacheSize), Scope: classifier, forest: f}, nil
 }
 
 // Close stops the manager goroutine, the file watcher, LSP clients, the git
-// index, and the store.
+// index, and the store. A second call returns the first result and does not
+// close done again.
 func (m *CodebaseModel) Close() error {
-	if m.done != nil {
-		close(m.done)
-		<-m.stopped // wait for manager to exit
-	}
-	if m.LSP != nil {
-		m.LSP.Close()
-	}
-	if m.Cache != nil {
-		m.Cache.Clear()
-	}
-	if m.w != nil {
-		_ = m.w.Close()
-	}
-	if m.GitIndex != nil {
-		_ = m.GitIndex.Close()
-	}
-	return m.Store.Close()
+	m.closeOnce.Do(func() {
+		if m.done != nil {
+			close(m.done)
+			<-m.stopped // wait for manager to exit
+		}
+		if m.LSP != nil {
+			m.LSP.Close()
+		}
+		if m.Cache != nil {
+			m.Cache.Clear()
+		}
+		if m.w != nil {
+			_ = m.w.Close()
+		}
+		if m.GitIndex != nil {
+			_ = m.GitIndex.Close()
+		}
+		m.closeErr = m.Store.Close()
+		if m.storeLease != nil {
+			m.closeErr = errors.Join(m.closeErr, m.storeLease.Close())
+		}
+	})
+	return m.closeErr
 }
 
 // FileAccessors returns a FileAccessor for each tracked file, optionally
@@ -669,10 +679,10 @@ func (m *CodebaseModel) parseAndIndexFile(path string) {
 	records := symbolsToRecords(symbols, path, source)
 	edges := index.ExtractEdgesFromParts(source, tree, adapter, mode)
 
-	_ = m.Store.UpsertFile(path, ext, mtime, contentHash, stored, fileScope.String())
-	_ = m.Store.UpdateSymbols(path, records)
-	_ = m.Store.UpdateRefs(path, edgesToRecords(edges))
-	_ = m.Store.RecomputeImportance()
+	if err := m.Store.IndexFile(path, ext, mtime, contentHash, stored, fileScope.String(), records, edgesToRecords(edges)); err != nil {
+		log.Printf("sawmill: indexing %s: %v", path, err)
+		return
+	}
 	if m.Embedder != nil {
 		if _, err := embedFiltered(context.Background(), m.Store, m.Embedder, path); err != nil {
 			log.Printf("sawmill: re-embedding %s: %v", path, err)
@@ -763,9 +773,7 @@ func incrementalParse(root string, s *store.Store, classifier *scope.Classifier)
 		tree.Close()
 
 		records := symbolsToRecords(symbols, path, source)
-		_ = s.UpsertFile(path, ext, mtime, contentHash, stored, fileScope.String())
-		_ = s.UpdateSymbols(path, records)
-		_ = s.UpdateRefs(path, edgesToRecords(edges))
+		_ = s.IndexFile(path, ext, mtime, contentHash, stored, fileScope.String(), records, edgesToRecords(edges))
 
 		return nil
 	})

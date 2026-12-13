@@ -137,7 +137,7 @@ func TestExtractToEnvIdempotent(t *testing.T) {
 
 	// Re-parse, run again with the same key. The literal is now gone from
 	// source so we expect "not found in scope".
-	if _, isErr, _ := h.handleParse(map[string]any{"path": h.model.Root}); isErr {
+	if _, isErr, _ := h.handleParse(map[string]any{"path": h.phase.model.Root}); isErr {
 		t.Fatal("re-parse errored")
 	}
 	text, _, _ := h.handleExtractToEnv(map[string]any{
@@ -188,12 +188,12 @@ func TestExtractToEnvUpdatesExistingKey(t *testing.T) {
 	}
 }
 
-// TestExtractToEnvPreservesGitignoreWildcard verifies that an existing
-// `*.env` or similar wildcard pattern is honoured.
+// TestExtractToEnvPreservesGitignoreWildcard verifies that a pattern Git
+// itself treats as matching a file named .env is left alone.
 func TestExtractToEnvPreservesGitignoreWildcard(t *testing.T) {
 	h := testHandler(t, map[string]string{
 		"main.py":    `def f(): return "v"`,
-		".gitignore": "node_modules/\n.env.*\n",
+		".gitignore": "node_modules/\n*.env\n",
 	})
 	if _, isErr, _ := h.handleExtractToEnv(map[string]any{
 		"literal": `"v"`, "var_name": "V",
@@ -205,8 +205,45 @@ func TestExtractToEnvPreservesGitignoreWildcard(t *testing.T) {
 	}
 	gi := readFile(t, h, ".gitignore")
 	if strings.Count(gi, ".env") != 1 {
-		t.Errorf(".env line should not be added when wildcard already covers it; got:\n%s", gi)
+		t.Errorf(".env line should not be added when *.env already covers it; got:\n%s", gi)
 	}
+}
+
+// TestExtractToEnvAddsDotEnvWhenPatternDoesNotMatch verifies that patterns
+// which look similar to .env, but do not match a file of that name, still
+// get an explicit .env line. Git ignores .env.local under .env.* and the
+// contents of a directory named .env under .env/*, and ignores neither as
+// the file .env.
+func TestExtractToEnvAddsDotEnvWhenPatternDoesNotMatch(t *testing.T) {
+	for _, gi := range []string{".env.*\n", ".env/*\n", "# .env\n", "!.env\n"} {
+		t.Run(gi, func(t *testing.T) {
+			h := testHandler(t, map[string]string{
+				"main.py":    `def f(): return "v"`,
+				".gitignore": gi,
+			})
+			if _, isErr, _ := h.handleExtractToEnv(map[string]any{
+				"literal": `"v"`, "var_name": "V",
+			}); isErr {
+				t.Fatal("extract errored")
+			}
+			if _, isErr, _ := h.handleApply(map[string]any{"confirm": true}); isErr {
+				t.Fatal("apply errored")
+			}
+			got := readFile(t, h, ".gitignore")
+			if !gitignoreHasDotEnvLine(got) {
+				t.Fatalf(".gitignore should list .env as its own line:\n%s", got)
+			}
+		})
+	}
+}
+
+func gitignoreHasDotEnvLine(content string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		if strings.TrimSpace(line) == ".env" {
+			return true
+		}
+	}
+	return false
 }
 
 // TestExtractToEnvValidation verifies parameter validation.
@@ -235,14 +272,14 @@ func TestExtractToEnvValidation(t *testing.T) {
 // TestUnquoteLiteral tests the helper.
 func TestUnquoteLiteral(t *testing.T) {
 	cases := map[string]string{
-		`"foo"`:    "foo",
-		`'bar'`:    "bar",
-		"`baz`":    "baz",
-		`42`:       "42",
-		`""`:       "",
-		`""""`:     `""`, // outer pair stripped, leaving inner pair
+		`"foo"`:     "foo",
+		`'bar'`:     "bar",
+		"`baz`":     "baz",
+		`42`:        "42",
+		`""`:        "",
+		`""""`:      `""`, // outer pair stripped, leaving inner pair
 		`"unclosed`: `"unclosed`,
-		``:         ``,
+		``:          ``,
 	}
 	for in, want := range cases {
 		if got := unquoteLiteral(in); got != want {
@@ -254,7 +291,7 @@ func TestUnquoteLiteral(t *testing.T) {
 // helper mirroring readFile but returning empty string if the file doesn't exist.
 func readOptional(t *testing.T, h *Handler, rel string) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(h.model.Root, rel))
+	b, err := os.ReadFile(filepath.Join(h.phase.model.Root, rel))
 	if err != nil {
 		return ""
 	}

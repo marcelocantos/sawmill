@@ -25,8 +25,8 @@ changes that preserve formatting, comments, and whitespace.
 - **Behavioural equivalence**: `behavioural_equiv` drives two implementations on a shared input tape and reports per-horizon divergence (migration-fidelity oracle; not AST `semantic_diff`)
 - **Teach by example**: Point at existing code, name the variable parts,
   get a reusable template
-- **Conventions**: Define enforceable rules as JavaScript checks, verified
-  on every apply
+- **Conventions**: JavaScript checks you run with `check_conventions`.
+  `apply` does not run them and does not block on them
 - **Code generation**: JavaScript programs with a rich `ctx` API for
   coordinated multi-file edits
 - **Safe by default**: Diff preview before every write, backup/undo on
@@ -81,6 +81,14 @@ brew services start sawmill
 This launches `sawmill serve --addr 127.0.0.1:8765`, the HTTP MCP
 server. It starts automatically on login and persists parsed state
 across sessions.
+
+On the development host, run `launchd/install.sh` from a Sawmill checkout
+after installing the formula. The installer stops the Homebrew service,
+renders the tracked LaunchAgent `com.marcelocantos.sawmill` into
+`~/Library/LaunchAgents`, and starts the Homebrew Sawmill binary under launchd
+on the same address. Check it with
+`launchctl print gui/$(id -u)/com.marcelocantos.sawmill`; restart it with
+`launchctl kickstart -k gui/$(id -u)/com.marcelocantos.sawmill`.
 
 Confirm it's listening:
 
@@ -143,9 +151,13 @@ AI Agent ──HTTP──▶ sawmill serve (HTTP MCP server, port 8765)
 
 - `sawmill serve` is the HTTP MCP server, listening on `127.0.0.1:8765`
   (overridable with `--addr`). Started by `brew services start sawmill`.
+  Diagnostics (pprof) listen on `127.0.0.1:8766` unless `--debug-addr`
+  is empty.
 - Each MCP session runs in its own handler with per-session pending
   changes/backups; sessions targeting the same project root share a
-  parsed model via the internal model pool (amortised parsing).
+  model via the internal model pool. Source and symbols stay in SQLite.
+  Trees are parsed on demand and kept in a bounded LRU, not resident
+  for every file.
 - Stdio-only MCP clients connect through a transparent gateway such as
   [mcpbridge](https://github.com/marcelocantos/mcpbridge).
 
@@ -163,7 +175,7 @@ call `apply` to write changes, `undo` to revert.
 | `find_symbol` | Find all definitions of a symbol by name |
 | `find_references` | Find all usages of a symbol by name |
 | `search_code` | Full-text search over symbol name, signature, and leading doc; camelCase/snake_case subwords are individually searchable |
-| `semantic_search` | Natural-language hybrid search fusing BM25, vector embeddings, and 1-hop graph expansion (RRF); each hit shows which signals fired. Vector tier needs `SAWMILL_EMBED_MODEL` set |
+| `semantic_search` | Natural-language hybrid search fusing BM25, vector embeddings, summary embeddings, and 1-hop graph expansion (RRF); each hit shows which signals fired (`bm25`, `vec`, `summary`, `graph`). Vector tier needs `SAWMILL_EMBED_MODEL` set |
 | `find_by_concept` | Concept-level search — expands a query through curated + built-in concept dictionaries, ranks symbols by alias hits across the whole body |
 | `teach_concept` / `list_concepts` / `delete_concept` | Manage the project-extensible concept dictionary that `find_by_concept` expands |
 | `graph_expand` | Walk the symbol reference graph (forward/reverse) over call/type-use/import edges; `source` switches syntactic ↔ LLM knowledge graph |
@@ -323,3 +335,28 @@ rationale.
 
 [Apache 2.0](LICENSE). Binary distributions bundle permissively-licensed
 third-party components — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### Store maintenance
+
+On macOS and Linux, `sawmill serve` checks for unused stores at startup
+and every 24 hours. Run `sawmill prune --dry-run` to preview the same
+candidates or `sawmill prune` to remove them. Each removal is logged.
+
+Closed indexes expire after 30 idle days. Opening a project refreshes its
+age. A missing project under the system temporary directory qualifies at
+the next sweep regardless of age, provided its path matches the store hash.
+Legacy empty stores without a recoverable path keep the ordinary grace period.
+
+Active stores, unexpected files, unreadable stores and stores with saved
+recipes, conventions, invariants, equivalences, fixes, concepts or symbol
+summaries are preserved. SQLite recovers abandoned write-ahead logs under
+an exclusive directory lock. Remaining sidecars prevent removal. Previews
+read checkpointed stores directly and inspect pending WAL data on private
+snapshots (copy-on-write on APFS). An open SQLite handle can still prevent
+removal. Backups live separately.
+
+Watcher edits commit per file in WAL mode. Loading a project queues the
+initial PageRank calculation. Searches use zero rank until the first
+snapshot is ready, then the last complete snapshot. Refreshes start after
+two quiet seconds or 30 seconds of continuous edits, no more often than
+every ten seconds. Failed refreshes are logged and retried after a minute.

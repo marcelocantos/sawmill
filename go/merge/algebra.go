@@ -174,14 +174,21 @@ func resolveImport(base, ours, theirs []byte, t triple, opts Options) resolution
 	r := resolution{Key: t.Key}
 	keep := map[string][]byte{}
 	order := []string{}
-	add := func(specs []triple, side []byte) {
+	// Render each side with that side's own decl. Offsets from ours
+	// applied to theirs slice a different file and corrupt the spec.
+	addSide := func(specs []triple, side []byte, declOf func(triple) *decl) {
+		if side == nil {
+			return
+		}
 		for _, c := range specs {
-			if c.Ours != nil && side != nil {
-				if _, ok := keep[c.Key.Name]; !ok {
-					order = append(order, c.Key.Name)
-				}
-				keep[c.Key.Name] = renderSide(side, c.Ours)
+			d := declOf(c)
+			if d == nil {
+				continue
 			}
+			if _, ok := keep[c.Key.Name]; !ok {
+				order = append(order, c.Key.Name)
+			}
+			keep[c.Key.Name] = renderSide(side, d)
 		}
 	}
 	// Collect: base, then add ours and theirs additions.
@@ -203,8 +210,8 @@ func resolveImport(base, ours, theirs []byte, t triple, opts Options) resolution
 			keep[c.Key.Name] = bytesOf(base, c.Base)
 		}
 	}
-	add(t.NestedChildren, ours)
-	add(t.NestedChildren, theirs)
+	addSide(t.NestedChildren, ours, func(c triple) *decl { return c.Ours })
+	addSide(t.NestedChildren, theirs, func(c triple) *decl { return c.Theirs })
 	for _, c := range t.NestedChildren {
 		if c.Theirs != nil {
 			if _, ok := keep[c.Key.Name]; !ok {
