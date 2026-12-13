@@ -161,6 +161,11 @@ func Load(root string) (*CodebaseModel, error) {
 		return nil, err
 	}
 	s.ScheduleImportance()
+	// The disk as the initial index saw it is Refresh's baseline. Seeding
+	// from the store instead would count every file the index skipped (too
+	// large, a parse timeout) as new, and re-parse them all on the first
+	// query: minutes on a repo with big vendored C.
+	seen := scanIndexable(absRoot, classifier)
 
 	// Optional semantic-search tier. Configured via SAWMILL_EMBED_MODEL env;
 	// nil if unset — the store and graph tiers carry on regardless.
@@ -213,6 +218,7 @@ func Load(root string) (*CodebaseModel, error) {
 		reindex:     make(chan reindexReq),
 		done:        make(chan struct{}),
 		stopped:     make(chan struct{}),
+		seen:        seen,
 	}
 
 	// Open the git index if this directory is inside a git repo. Index HEAD in
@@ -598,6 +604,35 @@ func (m *CodebaseModel) reparse(path string) {
 	m.parseAndIndexFile(path)
 }
 
+// scanIndexable returns the modification time of every file under root that
+// sawmill indexes.
+func scanIndexable(root string, classifier *scope.Classifier) map[string]time.Time {
+	now := map[string]time.Time{}
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path != root && classifier.ShouldSkipDir(path) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		ext := strings.TrimPrefix(filepath.Ext(path), ".")
+		if ext == "" || adapters.ForExtension(ext) == nil {
+			return nil
+		}
+		if classifier.Classify(path, false) == scope.Ignored {
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			now[path] = info.ModTime()
+		}
+		return nil
+	})
+	return now
+}
+
 // Refresh brings the store up to date with the disk before a query. The
 // watcher catches up eventually, but only after its debounce window, and a
 // query inside that window answered from old bytes: a migrate run straight
@@ -611,31 +646,11 @@ func (m *CodebaseModel) Refresh() {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
 
-	now := map[string]time.Time{}
-	_ = filepath.WalkDir(m.Root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			if path != m.Root && m.Scope.ShouldSkipDir(path) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		ext := strings.TrimPrefix(filepath.Ext(path), ".")
-		if ext == "" || adapters.ForExtension(ext) == nil {
-			return nil
-		}
-		if m.Scope.Classify(path, false) == scope.Ignored {
-			return nil
-		}
-		if info, err := d.Info(); err == nil {
-			now[path] = info.ModTime()
-		}
-		return nil
-	})
+	now := scanIndexable(m.Root, m.Scope)
 
 	if m.seen == nil {
+		// Not seeded at load (a model built some other way): the store's
+		// own record is the next best baseline.
 		seen, err := m.Store.TrackedMtimes()
 		if err != nil {
 			return
