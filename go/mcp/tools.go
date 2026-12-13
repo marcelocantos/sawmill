@@ -4,6 +4,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -315,7 +316,7 @@ func (h *Handler) renameGo(m *model.CodebaseModel, accessors []*forest.FileAcces
 		}
 		off, ok := byteOffsetForLineCol(src, line, col)
 		if !ok {
-			return nil, fmt.Sprintf("%s has no line %d", relPath(m.Root, file), line), true
+			return nil, fmt.Sprintf("%s has no line %d column %d; nothing renamed.", relPath(m.Root, file), line, col), true
 		}
 		// The anchor must sit on an occurrence of the name. A line anchor
 		// with no column (column 1) may instead name a line holding exactly
@@ -383,42 +384,51 @@ func lineColForOffset(src []byte, off uint) (int, int) {
 	return line, col
 }
 
-// resolveAnchor finds the occurrence of name an anchor at off names. The
-// identifier under off must be name; failing that, an anchor at column 1
-// (a bare line anchor) may name a line with exactly one occurrence.
+// resolveAnchor finds the occurrence of name an anchor at off names, by the
+// syntax tree: the identifier under off must be name; failing that, an
+// anchor at column 1 (a bare line anchor) may name a line holding exactly
+// one identifier spelled name. Occurrences in comments and strings are not
+// identifiers and never count.
 func resolveAnchor(src []byte, off uint, col int, name string) (uint, string) {
-	isIdent := func(b byte) bool {
-		return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0x80
+	tree, err := forest.ParseSource(src, adapters.ForExtension("go"))
+	if err != nil || tree == nil {
+		return 0, "the file does not parse"
 	}
-	start := off
-	for start > 0 && start <= uint(len(src)) && isIdent(src[start-1]) {
-		start--
+	defer tree.Close()
+	isIdentKind := func(k string) bool {
+		switch k {
+		case "identifier", "field_identifier", "type_identifier", "package_identifier", "label_name":
+			return true
+		}
+		return false
 	}
-	if expectIdent(src, start, name) {
-		return start, ""
+	if n := tree.RootNode().DescendantForByteRange(off, off); n != nil && isIdentKind(n.Kind()) && string(src[n.StartByte():n.EndByte()]) == name {
+		return n.StartByte(), ""
 	}
 	if col > 1 {
 		return 0, fmt.Sprintf("the anchor is not on %q", name)
 	}
-	lineStart := off
-	for lineStart > 0 && src[lineStart-1] != '\n' {
-		lineStart--
-	}
-	lineEnd := off
-	for lineEnd < uint(len(src)) && src[lineEnd] != '\n' {
-		lineEnd++
-	}
+	row := uint(bytes.Count(src[:off], []byte("\n")))
 	var hits []uint
-	for i := lineStart; i+uint(len(name)) <= lineEnd; i++ {
-		if expectIdent(src, i, name) {
-			hits = append(hits, i)
+	var walk func(n *tree_sitter.Node)
+	walk = func(n *tree_sitter.Node) {
+		if n == nil || uint(n.StartPosition().Row) > row || uint(n.EndPosition().Row) < row {
+			return
+		}
+		if isIdentKind(n.Kind()) && uint(n.StartPosition().Row) == row && string(src[n.StartByte():n.EndByte()]) == name {
+			hits = append(hits, n.StartByte())
+			return
+		}
+		for i := uint(0); i < n.ChildCount(); i++ {
+			walk(n.Child(i))
 		}
 	}
+	walk(tree.RootNode())
 	switch len(hits) {
 	case 1:
 		return hits[0], ""
 	case 0:
-		return 0, fmt.Sprintf("the line does not contain %q", name)
+		return 0, fmt.Sprintf("the line does not contain the identifier %q", name)
 	}
 	return 0, fmt.Sprintf("the line contains %q %d times; give the column of the one to rename", name, len(hits))
 }
@@ -433,29 +443,25 @@ func byteOffsetForLineCol(source []byte, line, col int) (uint, bool) {
 	if col < 1 {
 		col = 1
 	}
-	curLine := 1
 	lineStart := 0
-	for i := 0; i < len(source); i++ {
-		if curLine == line {
-			off := lineStart + (col - 1)
-			if off > len(source) {
-				off = len(source)
-			}
-			return uint(off), true
+	for cur := 1; cur < line; cur++ {
+		nl := bytes.IndexByte(source[lineStart:], '\n')
+		if nl < 0 {
+			return 0, false
 		}
-		if source[i] == '\n' {
-			curLine++
-			lineStart = i + 1
-		}
+		lineStart += nl + 1
 	}
-	if curLine == line {
-		off := lineStart + (col - 1)
-		if off > len(source) {
-			off = len(source)
-		}
-		return uint(off), true
+	lineEnd := len(source)
+	if nl := bytes.IndexByte(source[lineStart:], '\n'); nl >= 0 {
+		lineEnd = lineStart + nl
 	}
-	return 0, false
+	// A column past the end of its line names nothing on that line; it
+	// must not run on into the next one.
+	off := lineStart + (col - 1)
+	if off > lineEnd {
+		return 0, false
+	}
+	return uint(off), true
 }
 
 // ---- query ----------------------------------------------------------------

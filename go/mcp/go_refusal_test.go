@@ -61,7 +61,7 @@ func TestGoRenameRefusesUnmatchedAnchor(t *testing.T) {
 	args["from"] = "Missing"
 	callRefused(t, h, "rename", args, "the anchor is not on \"Missing\"")
 	args["column"] = 1
-	callRefused(t, h, "rename", args, "the line does not contain \"Missing\"")
+	callRefused(t, h, "rename", args, "the line does not contain the identifier \"Missing\"")
 	src, _ := os.ReadFile(filepath.Join(dir, "internal/store/store.go"))
 	if !strings.Contains(string(src), "type Store struct") {
 		t.Fatal("Store was renamed")
@@ -209,5 +209,92 @@ func TestParseGateComparesLocations(t *testing.T) {
 	_, notes := parseGate("/", []forest.FileChange{{Path: "/big.go", Original: nil, NewSource: huge}})
 	if len(notes) != 1 || !strings.Contains(notes[0], "not syntax-checked") {
 		t.Errorf("an unchecked file should be reported, got %v", notes)
+	}
+}
+
+// Re-check 1: a column past the end of its line is refused, not carried
+// onto the next line.
+func TestGoRenameRefusesColumnPastLineEnd(t *testing.T) {
+	requireGoTools(t)
+	dir := fixtureCopy(t)
+	h := closedAtEnd(t, NewHandler())
+	// Line 23 is "// DBPath returns the database file." (37 bytes); column
+	// 60 would land on line 24's DBPath if it ran on.
+	callRefused(t, h, "rename", map[string]any{"root": dir, "path": "internal/store/store.go", "from": "DBPath", "to": "P", "line": 23, "column": 60},
+		"has no line 23 column 60")
+	if off, ok := byteOffsetForLineCol([]byte("ab\ncd\n"), 1, 4); ok {
+		t.Errorf("column 4 on a 2-byte line resolved to offset %d", off)
+	}
+	if off, ok := byteOffsetForLineCol([]byte("ab\ncd\n"), 1, 3); !ok || off != 2 {
+		t.Errorf("end-of-line column: %d %v", off, ok)
+	}
+}
+
+// Re-check 1, sibling: an identifier spelled like the name inside a comment
+// or string is not an occurrence.
+func TestGoRenameLineAnchorIgnoresCommentsAndStrings(t *testing.T) {
+	requireGoTools(t)
+	dir := goModule(t, map[string]string{"a.go": "package mod\n\nfunc Grow() int { return 1 }\n\nvar x = Grow() // Grow \"Grow\"\n"})
+	h := closedAtEnd(t, NewHandler())
+	mustCall(t, h, "rename", map[string]any{"root": dir, "path": "a.go", "from": "Grow", "to": "Expand", "line": 5})
+	applyPending(t, h)
+	buildVet(t, dir)
+}
+
+const methodExprSrc = `package mod
+
+type Box[T any] struct{ v T }
+
+func (b Box[T]) Put(xs ...T) int { return len(xs) }
+
+type Crate = Box[int]
+
+func use() int {
+	b := Box[int]{}
+	return b.Put(1, 2) + Box[int].Put(b, 3) + Crate.Put(b) + Crate.Put(b, 4, 5)
+}
+
+var _ = use
+`
+
+// Re-check 3: method expressions through an alias and a generic
+// instantiation take the new argument after the receiver, also when the
+// method is variadic.
+func TestGoAddParameterMethodExpressionAliasGeneric(t *testing.T) {
+	requireGoTools(t)
+	dir := goModule(t, map[string]string{"box.go": methodExprSrc})
+	h := closedAtEnd(t, NewHandler())
+	mustCall(t, h, "add_parameter", map[string]any{"root": dir, "function": "Box.Put", "param_name": "tag", "param_type": "string", "default_value": `"t"`, "position": "first"})
+	applyPending(t, h)
+	buildVet(t, dir)
+	src, _ := os.ReadFile(filepath.Join(dir, "box.go"))
+	for _, want := range []string{"func (b Box[T]) Put(tag string, xs ...T) int", `b.Put("t", 1, 2)`, `Box[int].Put(b, "t", 3)`, `Crate.Put(b, "t")`, `Crate.Put(b, "t", 4, 5)`} {
+		if !strings.Contains(string(src), want) {
+			t.Errorf("missing %q:\n%s", want, src)
+		}
+	}
+}
+
+// Re-check 5: a comma that ends a trailing comment is not a separator; the
+// appended argument goes after the last argument, outside the comment.
+func TestGoAddParameterTrailingCommentComma(t *testing.T) {
+	requireGoTools(t)
+	dir := goModule(t, map[string]string{"c.go": `package mod
+
+func Sum(a, b int) int { return a + b }
+
+var total = Sum(
+	1,
+	2, // the second one, then,
+)
+`})
+	buildVet(t, dir)
+	h := closedAtEnd(t, NewHandler())
+	mustCall(t, h, "add_parameter", map[string]any{"root": dir, "function": "Sum", "param_name": "c", "param_type": "int", "default_value": "3"})
+	applyPending(t, h)
+	buildVet(t, dir)
+	src, _ := os.ReadFile(filepath.Join(dir, "c.go"))
+	if !strings.Contains(string(src), "2, 3, // the second one, then,") {
+		t.Errorf("argument not placed after the last argument:\n%s", src)
 	}
 }

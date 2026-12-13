@@ -6,6 +6,8 @@ package mcp
 import (
 	"bytes"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"regexp"
 	"strings"
 
@@ -181,25 +183,14 @@ func stringList(args map[string]any, key string) []string {
 	return out
 }
 
-// goImportCount counts import specs in Go source, cheaply: quoted paths
-// inside import declarations.
+// goImportCount counts the import specs in Go source, by the Go parser.
+// Source that does not parse counts as zero.
 func goImportCount(src []byte) int {
-	n := 0
-	inBlock := false
-	for _, line := range strings.Split(string(src), "\n") {
-		t := strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(t, "import ("):
-			inBlock = true
-		case inBlock && t == ")":
-			inBlock = false
-		case inBlock && strings.Contains(t, "\""):
-			n++
-		case strings.HasPrefix(t, "import ") && strings.Contains(t, "\""):
-			n++
-		}
+	f, err := parser.ParseFile(token.NewFileSet(), "x.go", src, parser.ImportsOnly)
+	if err != nil {
+		return 0
 	}
-	return n
+	return len(f.Imports)
 }
 
 // addImportToSource splices an import line into source after the file's

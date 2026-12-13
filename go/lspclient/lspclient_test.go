@@ -219,3 +219,15 @@ func TestWriteToStalledServerTimesOut(t *testing.T) {
 		t.Fatalf("write took %s", d)
 	}
 }
+
+// Re-check 4: a file the server was never told about is refused too.
+func TestReadUnchangedRefusesFileOutsideSnapshot(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "new.go")
+	if err := os.WriteFile(f, []byte("package x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{watched: map[string]time.Time{}}
+	if _, err := c.ReadUnchanged(f); !errors.Is(err, ErrChangedUnderServer) {
+		t.Fatalf("file absent from the snapshot: err = %v, want ErrChangedUnderServer", err)
+	}
+}

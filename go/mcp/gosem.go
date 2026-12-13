@@ -249,23 +249,32 @@ func goDeclsInFile(path string, source []byte, tree *tree_sitter.Tree) []goDecl 
 	return out
 }
 
-// goReceiverType returns the base type name of a method receiver list:
-// "(s *Store)" → "Store", "(l List[T])" → "List".
+// goReceiverType returns the base type name of a method receiver list, read
+// from the syntax tree: "(s *Store)" → "Store", "(m *Map[K, V])" → "Map".
 func goReceiverType(recv *tree_sitter.Node, source []byte) string {
 	if recv == nil {
 		return ""
 	}
-	s := string(source[recv.StartByte():recv.EndByte()])
-	s = strings.Trim(s, "()")
-	// Drop type arguments first: "l *Map[K, V]" has spaces inside them.
-	if i := strings.IndexByte(s, '['); i >= 0 {
-		s = s[:i]
+	var t *tree_sitter.Node
+	for i := uint(0); i < recv.NamedChildCount(); i++ {
+		if p := recv.NamedChild(i); p != nil && p.Kind() == "parameter_declaration" {
+			t = p.ChildByFieldName("type")
+			break
+		}
 	}
-	s = strings.TrimSpace(s)
-	if i := strings.LastIndexAny(s, " \t*"); i >= 0 {
-		s = s[i+1:]
+	for t != nil {
+		switch t.Kind() {
+		case "type_identifier":
+			return string(source[t.StartByte():t.EndByte()])
+		case "pointer_type", "parenthesized_type":
+			t = t.NamedChild(0)
+		case "generic_type":
+			t = t.ChildByFieldName("type")
+		default:
+			return ""
+		}
 	}
-	return strings.TrimSpace(s)
+	return ""
 }
 
 // goWorkspaceRoot returns the directory gopls should be started in for file:
@@ -424,6 +433,24 @@ func goNodeAt(tree *tree_sitter.Tree, source []byte, line, col int) *tree_sitter
 	return tree.RootNode().DescendantForByteRange(off, off+1)
 }
 
+// goIdentAt reports whether the syntax tree has an identifier spelled name
+// starting at the 1-based line and byte column.
+func goIdentAt(tree *tree_sitter.Tree, src []byte, line, col int, name string) bool {
+	off, ok := byteOffsetForLineCol(src, line, col)
+	if !ok {
+		return false
+	}
+	n := tree.RootNode().DescendantForByteRange(off, off)
+	if n == nil || n.StartByte() != off {
+		return false
+	}
+	switch n.Kind() {
+	case "identifier", "field_identifier", "type_identifier":
+		return string(src[n.StartByte():n.EndByte()]) == name
+	}
+	return false
+}
+
 // goParamSlot is one logical parameter: a name in a parameter declaration,
 // or a whole unnamed declaration.
 type goParamSlot struct {
@@ -488,27 +515,105 @@ func goSlotIndex(position string, n int) (int, error) {
 
 // goListInsert returns the edit inserting text before item idx of a
 // parenthesised list whose items are given (idx == len(items) appends).
-func goListInsert(src []byte, list *tree_sitter.Node, items []*tree_sitter.Node, idx int, text string) rewrite.Edit {
+// Positions come from the list's own tokens, never from scanning its text:
+// a comma inside a trailing comment is not a separator.
+func goListInsert(list *tree_sitter.Node, items []*tree_sitter.Node, idx int, text string) (rewrite.Edit, error) {
 	if idx < len(items) {
 		at := items[idx].StartByte()
-		return rewrite.Edit{Start: at, End: at, Replacement: text + ", "}
+		return rewrite.Edit{Start: at, End: at, Replacement: text + ", "}, nil
 	}
-	// Append: before ')' or after a trailing comma.
-	closeParen := list.EndByte() - 1
-	for closeParen > list.StartByte() && src[closeParen] != ')' {
-		closeParen--
+	var open, trailingComma *tree_sitter.Node
+	var lastEnd uint
+	if len(items) > 0 {
+		lastEnd = items[len(items)-1].EndByte()
 	}
-	i := closeParen
-	for i > list.StartByte()+1 && strings.ContainsRune(" \t\r\n", rune(src[i-1])) {
-		i--
+	for i := uint(0); i < list.ChildCount(); i++ {
+		c := list.Child(i)
+		if c == nil {
+			continue
+		}
+		switch c.Kind() {
+		case "(":
+			open = c
+		case ",":
+			if len(items) > 0 && c.StartByte() >= lastEnd {
+				trailingComma = c
+			}
+		}
 	}
-	if src[i-1] == ',' {
-		return rewrite.Edit{Start: i, End: i, Replacement: " " + text + ","}
+	switch {
+	case trailingComma != nil:
+		at := trailingComma.EndByte()
+		return rewrite.Edit{Start: at, End: at, Replacement: " " + text + ","}, nil
+	case len(items) > 0:
+		return rewrite.Edit{Start: lastEnd, End: lastEnd, Replacement: ", " + text}, nil
+	case open != nil:
+		return rewrite.Edit{Start: open.EndByte(), End: open.EndByte(), Replacement: text}, nil
 	}
-	if len(items) == 0 {
-		return rewrite.Edit{Start: closeParen, End: closeParen, Replacement: text}
+	return rewrite.Edit{}, fmt.Errorf("list at byte %d has no opening parenthesis", list.StartByte())
+}
+
+// goOperandIsType reports whether the operand of a selector call names a
+// type, which makes the call a method expression (T.M(recv, args...)). It
+// asks gopls where the operand's base identifier is defined: a type or alias
+// declaration means a type, whatever the spelling (*T, pkg.T, List[int], an
+// alias). An operand sawmill cannot resolve is an error, not a guess.
+func goOperandIsType(c *lspclient.Client, file string, src []byte, operand *tree_sitter.Node) (bool, error) {
+	n := operand
+	for n != nil {
+		switch n.Kind() {
+		case "identifier", "type_identifier", "field_identifier":
+			goto resolved
+		case "parenthesized_expression", "parenthesized_type", "pointer_type":
+			n = n.NamedChild(0)
+		case "unary_expression":
+			n = n.ChildByFieldName("operand")
+		case "index_expression", "type_instantiation_expression":
+			n = n.ChildByFieldName("operand")
+			if n == nil {
+				n = operand.NamedChild(0)
+			}
+		case "generic_type":
+			n = n.ChildByFieldName("type")
+		case "selector_expression":
+			n = n.ChildByFieldName("field")
+		case "qualified_type":
+			n = n.ChildByFieldName("name")
+		default:
+			// A call result, a literal: a value.
+			return false, nil
+		}
 	}
-	return rewrite.Edit{Start: closeParen, End: closeParen, Replacement: ", " + text}
+	return false, fmt.Errorf("cannot read the operand at byte %d", operand.StartByte())
+resolved:
+	p := n.StartPosition()
+	locs, err := c.Definition(context.Background(), file, uint32(p.Row)+1, uint32(p.Column)+1)
+	if err != nil {
+		return false, err
+	}
+	if len(locs) == 0 {
+		return false, fmt.Errorf("gopls has no definition for %q", string(src[n.StartByte():n.EndByte()]))
+	}
+	def := locs[0]
+	dsrc, err := os.ReadFile(def.File)
+	if err != nil {
+		return false, err
+	}
+	tree, err := forest.ParseSource(dsrc, adapters.ForExtension("go"))
+	if err != nil || tree == nil {
+		return false, fmt.Errorf("parsing %s: %v", def.File, err)
+	}
+	defer tree.Close()
+	dn := goNodeAt(tree, dsrc, int(def.Line), int(def.Column))
+	if dn == nil || dn.Parent() == nil {
+		return false, nil
+	}
+	switch dn.Parent().Kind() {
+	case "type_spec", "type_alias":
+		name := dn.Parent().ChildByFieldName("name")
+		return name != nil && name.StartByte() == dn.StartByte(), nil
+	}
+	return false, nil
 }
 
 // goAddParameterChanges adds a parameter to the Go function or method d and
@@ -576,7 +681,7 @@ func goAddParameterChanges(m *model.CodebaseModel, d goDecl, paramName, paramTyp
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	if off, ok := byteOffsetForLineCol(df.src, d.Line, d.Col); !ok || !expectIdent(df.src, off, d.Name) {
+	if !goIdentAt(df.tree, df.src, d.Line, d.Col, d.Name) {
 		return nil, 0, nil, fmt.Errorf("%s is no longer at %s:%d:%d; retry", d.Qualified(), relPath(m.Root, d.File), d.Line, d.Col)
 	}
 	nameNode := goNodeAt(df.tree, df.src, d.Line, d.Col)
@@ -620,7 +725,11 @@ func goAddParameterChanges(m *model.CodebaseModel, d goDecl, paramName, paramTyp
 			declIdx++
 		}
 	}
-	df.edits = append(df.edits, goListInsert(df.src, params, declItems, declIdx, paramName+" "+paramType))
+	declEdit, err := goListInsert(params, declItems, declIdx, paramName+" "+paramType)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	df.edits = append(df.edits, declEdit)
 
 	// Call sites.
 	for _, r := range refs {
@@ -629,7 +738,7 @@ func goAddParameterChanges(m *model.CodebaseModel, d goDecl, paramName, paramTyp
 			return nil, 0, nil, err
 		}
 		site := fmt.Sprintf("%s:%d:%d", relPath(m.Root, r.File), r.Line, r.Column)
-		if off, ok := byteOffsetForLineCol(f.src, int(r.Line), int(r.Column)); !ok || !expectIdent(f.src, off, d.Name) {
+		if !goIdentAt(f.tree, f.src, int(r.Line), int(r.Column), d.Name) {
 			return nil, 0, nil, fmt.Errorf("gopls reported %s at %s, but the file holds something else there; nothing changed", d.Name, site)
 		}
 		id := goNodeAt(f.tree, f.src, int(r.Line), int(r.Column))
@@ -638,13 +747,15 @@ func goAddParameterChanges(m *model.CodebaseModel, d goDecl, paramName, paramTyp
 		if callee != nil && callee.Parent() != nil && callee.Parent().Kind() == "selector_expression" {
 			callee = callee.Parent()
 			// A method expression, T.M(recv, args) or (*T).M(recv, args),
-			// passes the receiver as its first argument.
+			// passes the receiver as its first argument. Whether the operand
+			// is a type is gopls's call, not the spelling's.
 			if d.Kind == "method" {
 				if operand := callee.ChildByFieldName("operand"); operand != nil {
-					op := strings.NewReplacer("(", "", ")", "", "*", "", " ", "").Replace(string(f.src[operand.StartByte():operand.EndByte()]))
-					if op == d.Receiver || strings.HasSuffix(op, "."+d.Receiver) {
-						methodExpr = true
+					isType, err := goOperandIsType(c, r.File, f.src, operand)
+					if err != nil {
+						return nil, 0, nil, fmt.Errorf("cannot tell whether the call at %s is a method expression (%v); nothing changed", site, err)
 					}
+					methodExpr = isType
 				}
 			}
 		}
@@ -691,7 +802,14 @@ func goAddParameterChanges(m *model.CodebaseModel, d goDecl, paramName, paramTyp
 		if mismatch {
 			return nil, 0, nil, fmt.Errorf("the call at %s passes %d argument(s) where %s takes %d; it may pass a multi-value call or a spread, and sawmill cannot place the new argument. Nothing changed", site, len(items), d.Qualified(), want)
 		}
-		f.edits = append(f.edits, goListInsert(f.src, args, items, ai, arg))
+		if methodExpr && ai < 1 {
+			return nil, 0, nil, fmt.Errorf("the method expression at %s would take the new argument before its receiver; nothing changed", site)
+		}
+		callEdit, err := goListInsert(args, items, ai, arg)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		f.edits = append(f.edits, callEdit)
 		calls++
 	}
 

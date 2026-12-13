@@ -479,7 +479,11 @@ func (c *Client) readUnchanged(path string) ([]byte, error) {
 		return nil, fmt.Errorf("%s: %w", path, ErrChangedUnderServer)
 	}
 	if c.watched != nil {
-		if seen, ok := c.watched[path]; ok && !seen.Equal(before.ModTime()) {
+		// A file missing from the snapshot is one the server was never told
+		// about (created since, or outside the root): nothing vouches that
+		// the server's offsets fit it.
+		seen, ok := c.watched[path]
+		if !ok || !seen.Equal(before.ModTime()) {
 			return nil, fmt.Errorf("%s: %w", path, ErrChangedUnderServer)
 		}
 	}
