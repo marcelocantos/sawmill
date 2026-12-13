@@ -4,9 +4,15 @@
 package e2e
 
 import (
+	"os"
 	"testing"
 
 	"github.com/marcelocantos/sawmill/internal/testhome"
 )
 
-func TestMain(m *testing.M) { testhome.Run(m) }
+// These suites drive tools outside the default core set (transform,
+// find_symbol, central_symbols), so they serve the full surface.
+func TestMain(m *testing.M) {
+	_ = os.Setenv("SAWMILL_TOOLS", "all")
+	testhome.Run(m)
+}

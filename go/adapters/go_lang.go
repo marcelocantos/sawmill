@@ -30,7 +30,7 @@ func (a *GoAdapter) IdentifierQuery() string {
 }
 
 func (a *GoAdapter) CallExprQuery() string {
-	return "(call_expression function: (identifier) @name) @call"
+	return `[(call_expression function: (identifier) @name) (call_expression function: (selector_expression field: (field_identifier) @name))] @call`
 }
 
 func (a *GoAdapter) TypeDefQuery() string {

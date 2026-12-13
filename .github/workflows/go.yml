@@ -20,5 +20,8 @@ jobs:
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
+      # The Go verbs (find_references, rename, add_parameter) answer from
+      # gopls, and the T117 e2e suite fails rather than skips without it.
+      - run: go install golang.org/x/tools/gopls@v0.21.1 && echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - run: go build ./...
       - run: go test ./... -count=1 -race

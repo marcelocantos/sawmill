@@ -166,10 +166,7 @@ func (h *Handler) handlePromoteConstant(args map[string]any) (string, bool, erro
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Promoted %s = %s in %d file(s) (%d replacement(s), %d declaration(s) added). Call apply to write.\n\n",
 		name, literal, len(changes), totalReplacements, totalDeclarationsAdded)
-	for _, d := range diffs {
-		sb.WriteString(d)
-		sb.WriteString("\n")
-	}
+	h.writeDiffs(&sb, args, diffs)
 	return sb.String(), false, nil
 }
 

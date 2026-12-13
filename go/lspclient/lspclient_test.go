@@ -4,8 +4,14 @@
 package lspclient
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/marcelocantos/sawmill/adapters"
 )
@@ -128,9 +134,9 @@ func TestPoolClose(t *testing.T) {
 // nilLSPAdapter is a test adapter that returns nil for LSPCommand.
 type nilLSPAdapter struct{ adapters.CppAdapter }
 
-func (a *nilLSPAdapter) LSPCommand() []string    { return nil }
-func (a *nilLSPAdapter) LSPLanguageID() string    { return "test" }
-func (a *nilLSPAdapter) Extensions() []string     { return []string{"test"} }
+func (a *nilLSPAdapter) LSPCommand() []string  { return nil }
+func (a *nilLSPAdapter) LSPLanguageID() string { return "test" }
+func (a *nilLSPAdapter) Extensions() []string  { return []string{"test"} }
 
 // fakeLSPAdapter is a test adapter that returns a custom LSP command.
 type fakeLSPAdapter struct {
@@ -138,5 +144,36 @@ type fakeLSPAdapter struct {
 	cmd []string
 }
 
-func (a *fakeLSPAdapter) LSPCommand() []string { return a.cmd }
+func (a *fakeLSPAdapter) LSPCommand() []string  { return a.cmd }
 func (a *fakeLSPAdapter) LSPLanguageID() string { return "fake" }
+
+// TestFileURIIsFileURL pins the encoding: slashes stay slashes.
+func TestFileURIIsFileURL(t *testing.T) {
+	if got := fileURI("/tmp/test/foo.go"); got != "file:///tmp/test/foo.go" {
+		t.Fatalf("fileURI = %q, want file:///tmp/test/foo.go", got)
+	}
+	if got := uriToFile("file:///tmp/test/foo.go"); got != "/tmp/test/foo.go" {
+		t.Fatalf("uriToFile = %q", got)
+	}
+	if got := fileURI("/tmp/a b/c.go"); got != "file:///tmp/a%20b/c.go" {
+		t.Fatalf("fileURI with a space = %q", got)
+	}
+}
+
+// TestDiagnosticsTimeoutIsAnError: a server that never publishes is not a
+// clean file.
+func TestDiagnosticsTimeoutIsAnError(t *testing.T) {
+	clientEnd, serverEnd := net.Pipe()
+	defer clientEnd.Close()
+	defer serverEnd.Close()
+	go io.Copy(io.Discard, serverEnd) //nolint:errcheck // a server that reads and never answers
+	c := &Client{conn: newConn(clientEnd), langID: "go", versions: map[string]int{}, utf8: true}
+	f := filepath.Join(t.TempDir(), "x.go")
+	if err := os.WriteFile(f, []byte("package x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diags, err := c.diagnostics(context.Background(), f, 200*time.Millisecond)
+	if err == nil {
+		t.Fatalf("diagnostics with no publication returned %v and no error", diags)
+	}
+}

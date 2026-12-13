@@ -35,7 +35,7 @@ func (h *Handler) handleMigratePattern(args map[string]any) (string, bool, error
 		return err.Error(), true, nil
 	}
 	pathFilter := optString(args, "path")
-	addImport := optString(args, "add_import")
+	addImports := stringList(args, "add_import")
 	dropImport := optString(args, "drop_import")
 	format := optBool(args, "format")
 
@@ -88,16 +88,35 @@ func (h *Handler) handleMigratePattern(args map[string]any) (string, bool, error
 			added := false
 			dropped := false
 
-			if addImport != "" {
-				if updated, didAdd := addImportToSource(newSource, adapter, addImport); didAdd {
-					newSource = updated
-					added = true
+			if isGoPath(acc.Path()) {
+				// Go: real import-block edits, and goimports's clean-up of
+				// imports the rewrite left unused (os after os.IsNotExist
+				// goes, for one).
+				before := goImportCount(newSource)
+				if dropImport != "" {
+					if updated, didDrop := dropImportFromSourceIfUnused(newSource, adapter, dropImport); didDrop {
+						newSource = updated
+					}
 				}
-			}
-			if dropImport != "" {
-				if updated, didDrop := dropImportFromSourceIfUnused(newSource, adapter, dropImport); didDrop {
-					newSource = updated
-					dropped = true
+				fixed, n, ferr := rewrite.GoFixImports(acc.Path(), newSource, addImports)
+				if ferr != nil {
+					return fmt.Errorf("rewrite left %s unparseable: %w", relPath(m.Root, acc.Path()), ferr)
+				}
+				newSource = fixed
+				added = n > 0
+				dropped = goImportCount(newSource) < before+n
+			} else {
+				for _, imp := range addImports {
+					if updated, didAdd := addImportToSource(newSource, adapter, imp); didAdd {
+						newSource = updated
+						added = true
+					}
+				}
+				if dropImport != "" {
+					if updated, didDrop := dropImportFromSourceIfUnused(newSource, adapter, dropImport); didDrop {
+						newSource = updated
+						dropped = true
+					}
 				}
 			}
 
@@ -133,19 +152,67 @@ func (h *Handler) handleMigratePattern(args map[string]any) (string, bool, error
 	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Migrated pattern in %d file(s) (%d rewrite(s); %d import(s) added, %d dropped). Call apply to write.\n\n",
+	fmt.Fprintf(&sb, "Migrated pattern in %d file(s) (%d rewrite(s); imports added in %d, dropped in %d). Call apply to write.\n\n",
 		len(changes), totalRewrites, importsAdded, importsDropped)
-	for _, d := range diffs {
-		sb.WriteString(d)
-		sb.WriteString("\n")
-	}
+	h.writeDiffs(&sb, args, diffs)
 	return sb.String(), false, nil
+}
+
+// stringList reads an argument that may be a JSON array of strings or a
+// single string holding a comma-separated list.
+func stringList(args map[string]any, key string) []string {
+	var out []string
+	switch v := args[key].(type) {
+	case string:
+		for _, part := range strings.Split(v, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+	case []string:
+		out = append(out, v...)
+	}
+	return out
+}
+
+// goImportCount counts import specs in Go source, cheaply: quoted paths
+// inside import declarations.
+func goImportCount(src []byte) int {
+	n := 0
+	inBlock := false
+	for _, line := range strings.Split(string(src), "\n") {
+		t := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(t, "import ("):
+			inBlock = true
+		case inBlock && t == ")":
+			inBlock = false
+		case inBlock && strings.Contains(t, "\""):
+			n++
+		case strings.HasPrefix(t, "import ") && strings.Contains(t, "\""):
+			n++
+		}
+	}
+	return n
 }
 
 // addImportToSource splices an import line into source after the file's
 // preamble (package + existing imports), if not already present. Returns
 // (new_source, added).
 func addImportToSource(source []byte, adapter adapters.LanguageAdapter, importPath string) ([]byte, bool) {
+	if adapter != nil && adapter.LSPLanguageID() == "go" {
+		out, n, err := rewrite.GoFixImports("source.go", source, []string{importPath})
+		if err != nil || n == 0 {
+			return source, false
+		}
+		return out, true
+	}
 	importLine := adapter.GenImport(importPath)
 	if bytes.Contains(source, []byte(importLine)) {
 		return source, false
@@ -182,15 +249,9 @@ func dropImportFromSourceIfUnused(source []byte, adapter adapters.LanguageAdapte
 }
 
 // findImportInsertionPos returns the byte offset at which to insert a new
-// import line. Defaults to the start of the file; for Go, after the package
-// declaration line.
+// import line: the start of the file. Go files never come here; they take
+// rewrite.GoFixImports, which edits the import block itself.
 func findImportInsertionPos(source []byte, adapter adapters.LanguageAdapter) uint {
-	if _, ok := adapter.(*adapters.GoAdapter); ok {
-		// After "package X\n".
-		if nl := bytes.IndexByte(source, '\n'); nl >= 0 {
-			return uint(nl + 1)
-		}
-	}
 	return 0
 }
 

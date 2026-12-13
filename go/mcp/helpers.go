@@ -51,16 +51,66 @@ func parseAction(action string, code, before, after *string) (*transform.Action,
 // buildParamText constructs the parameter text to insert into a function
 // signature. It returns something like "name: type = default" or "name",
 // depending on which optional fields are provided.
-func buildParamText(name string, paramType, defaultValue *string) string {
+func buildParamText(adapter adapters.LanguageAdapter, name string, paramType, defaultValue *string) string {
+	typ, def := "", ""
+	if paramType != nil {
+		typ = *paramType
+	}
+	if defaultValue != nil {
+		def = *defaultValue
+	}
+	lang := ""
+	if adapter != nil {
+		lang = adapter.LSPLanguageID()
+	}
+	switch lang {
+	case "go":
+		// No default parameters: the default is the argument written at
+		// each call site, which the Go route adds.
+		return strings.TrimSpace(name + " " + typ)
+	case "c", "java", "zig", "lua", "rust":
+		// No default parameters either; the declaration takes no default.
+		switch lang {
+		case "c", "java":
+			return strings.TrimSpace(typ + " " + name)
+		case "lua":
+			return name
+		}
+		if typ == "" {
+			return name
+		}
+		return name + ": " + typ
+	case "cpp", "csharp":
+		out := strings.TrimSpace(typ + " " + name)
+		if def != "" {
+			out += " = " + def
+		}
+		return out
+	case "php":
+		out := "$" + strings.TrimPrefix(name, "$")
+		if typ != "" {
+			out = typ + " " + out
+		}
+		if def != "" {
+			out += " = " + def
+		}
+		return out
+	case "javascript", "ruby":
+		if def != "" {
+			return name + " = " + def
+		}
+		return name
+	}
+	// Python, TypeScript, Kotlin, Swift: "name: type = default".
 	var sb strings.Builder
 	sb.WriteString(name)
-	if paramType != nil && *paramType != "" {
+	if typ != "" {
 		sb.WriteString(": ")
-		sb.WriteString(*paramType)
+		sb.WriteString(typ)
 	}
-	if defaultValue != nil && *defaultValue != "" {
+	if def != "" {
 		sb.WriteString(" = ")
-		sb.WriteString(*defaultValue)
+		sb.WriteString(def)
 	}
 	return sb.String()
 }
@@ -204,12 +254,33 @@ func resolveParamPosition(
 		}
 	}
 
-	if position == "" || position == "last" {
-		// Insert before the closing paren, after a comma if there are existing params.
+	// A list that already ends in a comma (a multi-line Go call or
+	// signature, a Python or TypeScript trailing comma) takes the new item
+	// after that comma, followed by its own; inserting ", x" before the
+	// paren would leave ",\n, x" behind.
+	trailingComma := -1
+	for i := closeParen; i > openParen+1; i-- {
+		c := source[i-1]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			continue
+		}
+		if c == ',' {
+			trailingComma = int(i - 1)
+		}
+		break
+	}
+	appendAtEnd := func() (uint, string, string, error) {
+		if trailingComma >= 0 {
+			return uint(trailingComma + 1), " ", ",", nil
+		}
 		if len(paramNodes) > 0 {
 			return closeParen, ", ", "", nil
 		}
 		return closeParen, "", "", nil
+	}
+
+	if position == "" || position == "last" {
+		return appendAtEnd()
 	}
 
 	if position == "first" {
@@ -230,11 +301,7 @@ func resolveParamPosition(
 	}
 
 	if idx > len(paramNodes) || len(paramNodes) == 0 {
-		// Append at end.
-		if len(paramNodes) > 0 {
-			return closeParen, ", ", "", nil
-		}
-		return closeParen, "", "", nil
+		return appendAtEnd()
 	}
 
 	// Insert before the idx-th parameter (1-based).

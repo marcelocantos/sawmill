@@ -121,10 +121,7 @@ func (h *Handler) handleExtractToEnv(args map[string]any) (string, bool, error) 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Extracted %s → env var %s in %d file(s) (%d replacement(s)). Call apply to write.\n\n",
 		literal, varName, len(changes), totalReplacements)
-	for _, d := range diffs {
-		sb.WriteString(d)
-		sb.WriteString("\n")
-	}
+	h.writeDiffs(&sb, args, diffs)
 	// Nudge the user to ensure the relevant module is imported.
 	sb.WriteString("Note: ensure your code imports the module providing the env read (os in Go/Python, std::env in Rust, <cstdlib> in C++).\n")
 	return sb.String(), false, nil

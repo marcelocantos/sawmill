@@ -26,15 +26,62 @@ import (
 
 // editCollector accumulates edits across multiple files.
 type editCollector struct {
-	edits    map[string][]rewrite.Edit
-	newFiles map[string]string
+	edits     map[string][]rewrite.Edit
+	newFiles  map[string]string
+	goImports map[string][]string
 }
 
 func newEditCollector() *editCollector {
 	return &editCollector{
-		edits:    make(map[string][]rewrite.Edit),
-		newFiles: make(map[string]string),
+		edits:     make(map[string][]rewrite.Edit),
+		newFiles:  make(map[string]string),
+		goImports: make(map[string][]string),
 	}
+}
+
+// register installs the host callbacks every codegen VM shares.
+func (c *editCollector) register(vm *quickjs.VM) {
+	vm.RegisterFunc("__addGoImport", func(file, path string) {
+		c.goImports[file] = append(c.goImports[file], path)
+	}, false)
+}
+
+// changes applies the collected edits and Go imports to the forest's files.
+func (c *editCollector) changes(f *forest.Forest) ([]forest.FileChange, error) {
+	var changes []forest.FileChange
+	for _, file := range f.Files {
+		edits, hasEdits := c.edits[file.Path]
+		imps, hasImports := c.goImports[file.Path]
+		if !hasEdits && !hasImports {
+			continue
+		}
+		sort.Slice(edits, func(i, j int) bool {
+			return edits[i].Start < edits[j].Start
+		})
+		newSource := rewrite.ApplyEdits(file.OriginalSource, edits)
+		if hasImports {
+			fixed, _, err := rewrite.GoFixImports(file.Path, newSource, imps)
+			if err != nil {
+				return nil, fmt.Errorf("adding imports to %s: %w", file.Path, err)
+			}
+			newSource = fixed
+		}
+		if string(newSource) != string(file.OriginalSource) {
+			changes = append(changes, forest.FileChange{
+				Path:      file.Path,
+				Original:  file.OriginalSource,
+				NewSource: newSource,
+			})
+		}
+	}
+	for path, content := range c.newFiles {
+		changes = append(changes, forest.FileChange{
+			Path:      path,
+			Original:  nil,
+			NewSource: []byte(content),
+		})
+	}
+	return changes, nil
 }
 
 func (c *editCollector) addEdit(file string, edit rewrite.Edit) {
@@ -190,6 +237,12 @@ const ctxSetupTemplate = `
         else if (ext === "kt" || ext === "kts") langId = "kotlin";
         else if (ext === "swift") langId = "swift";
         else if (ext === "c") langId = "c";
+        if (langId === "go") {
+            // Go imports go into the import block, after the package
+            // clause; the host edits the block once the program finishes.
+            __addGoImport(filePath, importPath);
+            return;
+        }
         var code = __genImport(langId, importPath);
         if (code) {
             __editFile(filePath, 0, 0, code);
@@ -217,6 +270,7 @@ func RunCodegen(f *forest.Forest, program string) ([]forest.FileChange, error) {
 	defer vm.Close()
 
 	collector := newEditCollector()
+	collector.register(vm)
 
 	// Register __editFile callback.
 	vm.RegisterFunc("__editFile", func(file string, start, end int, replacement string) {
@@ -279,39 +333,7 @@ func RunCodegen(f *forest.Forest, program string) ([]forest.FileChange, error) {
 		return nil, fmt.Errorf("executing codegen program: %w", err)
 	}
 
-	// Collect results.
-	var changes []forest.FileChange
-
-	for _, file := range f.Files {
-		fileKey := file.Path
-		edits, ok := collector.edits[fileKey]
-		if !ok {
-			continue
-		}
-
-		sort.Slice(edits, func(i, j int) bool {
-			return edits[i].Start < edits[j].Start
-		})
-
-		newSource := rewrite.ApplyEdits(file.OriginalSource, edits)
-		if string(newSource) != string(file.OriginalSource) {
-			changes = append(changes, forest.FileChange{
-				Path:      file.Path,
-				Original:  file.OriginalSource,
-				NewSource: newSource,
-			})
-		}
-	}
-
-	for path, content := range collector.newFiles {
-		changes = append(changes, forest.FileChange{
-			Path:      path,
-			Original:  nil,
-			NewSource: []byte(content),
-		})
-	}
-
-	return changes, nil
+	return collector.changes(f)
 }
 
 // lspCtxSetup is the JS code that wires LSP methods onto the ctx object.
@@ -345,6 +367,7 @@ func RunCodegenWithLSP(f *forest.Forest, program string, lspPool *lspclient.Pool
 	defer vm.Close()
 
 	collector := newEditCollector()
+	collector.register(vm)
 
 	// Register standard callbacks.
 	vm.RegisterFunc("__editFile", func(file string, start, end int, replacement string) {
@@ -467,32 +490,7 @@ func RunCodegenWithLSP(f *forest.Forest, program string, lspPool *lspclient.Pool
 		return nil, fmt.Errorf("executing codegen program: %w", err)
 	}
 
-	var changes []forest.FileChange
-	for _, file := range f.Files {
-		edits, ok := collector.edits[file.Path]
-		if !ok {
-			continue
-		}
-		sort.Slice(edits, func(i, j int) bool {
-			return edits[i].Start < edits[j].Start
-		})
-		newSource := rewrite.ApplyEdits(file.OriginalSource, edits)
-		if string(newSource) != string(file.OriginalSource) {
-			changes = append(changes, forest.FileChange{
-				Path:      file.Path,
-				Original:  file.OriginalSource,
-				NewSource: newSource,
-			})
-		}
-	}
-	for path, content := range collector.newFiles {
-		changes = append(changes, forest.FileChange{
-			Path:      path,
-			Original:  nil,
-			NewSource: []byte(content),
-		})
-	}
-	return changes, nil
+	return collector.changes(f)
 }
 
 // adapterForFile returns the language adapter for a file based on its extension.
@@ -537,6 +535,7 @@ func RunConventionCheck(f *forest.Forest, checkProgram string) ([]ConventionViol
 	vm.RegisterFunc("__genField", func(string, string, string, string) string { return "" }, false)
 	vm.RegisterFunc("__genMethod", func(string, string, string, string, string, string) string { return "" }, false)
 	vm.RegisterFunc("__genImport", func(string, string) string { return "" }, false)
+	vm.RegisterFunc("__addGoImport", func(string, string) {}, false)
 
 	// Inject helpers.
 	if _, err := vm.Eval(codegenHelpers, quickjs.EvalGlobal); err != nil {

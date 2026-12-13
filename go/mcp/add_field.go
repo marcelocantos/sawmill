@@ -489,7 +489,7 @@ func collectAddFieldEdits(
 	// 2. Find factory functions and add parameter.
 	factoryNames := file.Adapter.FactoryFuncNames(typeName)
 	for _, fname := range factoryNames {
-		paramText := buildParamText(fieldName, ptr(fieldType), nil)
+		paramText := buildParamText(file.Adapter, fieldName, ptr(fieldType), nil)
 		factoryEdits := computeFactoryParamEdits(file, fname, paramText)
 		edits = append(edits, factoryEdits...)
 	}

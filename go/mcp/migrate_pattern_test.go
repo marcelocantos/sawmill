@@ -251,7 +251,9 @@ func TestContainsIdentifierToken(t *testing.T) {
 // TestAddImportToSourceIdempotent verifies that adding the same import
 // twice is a no-op the second time.
 func TestAddImportToSourceIdempotent(t *testing.T) {
-	src := []byte("package main\n\nfunc f() {}\n")
+	// The file uses fmt: an import nothing uses would not compile, and the
+	// Go route drops it.
+	src := []byte("package main\n\nfunc f() { fmt.Println() }\n")
 	adapter := &adapters.GoAdapter{}
 	out, added := addImportToSource(src, adapter, "fmt")
 	if !added {

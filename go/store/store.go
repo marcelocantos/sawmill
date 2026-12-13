@@ -612,6 +612,25 @@ type TrackedFileRecord struct {
 	ContentHash string
 }
 
+// TrackedMtimes returns the recorded modification time of every tracked file.
+func (s *Store) TrackedMtimes() (map[string]time.Time, error) {
+	rows, err := s.db.Query("SELECT path, mtime_secs, mtime_nanos FROM files")
+	if err != nil {
+		return nil, fmt.Errorf("listing tracked mtimes: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var path string
+		var secs, nanos int64
+		if err := rows.Scan(&path, &secs, &nanos); err != nil {
+			return nil, fmt.Errorf("scanning tracked mtime: %w", err)
+		}
+		out[path] = time.Unix(secs, nanos)
+	}
+	return out, rows.Err()
+}
+
 // TrackedFilesWithMeta returns metadata for all tracked files.
 func (s *Store) TrackedFilesWithMeta() ([]TrackedFileRecord, error) {
 	rows, err := s.db.Query("SELECT path, language, content_hash FROM files ORDER BY path")

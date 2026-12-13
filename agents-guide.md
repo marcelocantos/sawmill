@@ -99,23 +99,34 @@ is complete.
 
 ## Recommended Workflow
 
-1. **Parse first.** Call `parse` with the project root path on the first
-   call in each MCP session — this binds the session to a project root
-   and loads/indexes all source files. Subsequent `parse` calls re-use
-   the loaded model. Sessions targeting the same root share one model
-   internally (amortised parsing).
-2. **Query/find.** Use `query`, `find_symbol`, or `find_references` to
-   locate the code you need to change.
-3. **Transform.** Use `rename`, `transform`, `codegen`,
-   `add_parameter`, `rename_file`, `add_field`, `migrate_type`, etc. Every transform returns a unified diff
-   preview -- no files are modified yet.
-4. **Review the diff.** Inspect the returned diff before proceeding.
-5. **Apply.** Call `apply` with `confirm: true` to write changes to
-   disk. Sawmill creates backup files automatically.
-6. **Undo if needed.** Call `undo` to revert the last apply.
+1. **No setup call.** Pass `root=<project dir>` to any tool, or any
+   absolute path argument; the session binds to the enclosing
+   repository. `parse` still works (a file binds its repository) but is
+   never required. Every call first re-reads files changed on disk, so
+   edits made with Edit, sed or `git checkout` a moment earlier are in
+   the answer.
+2. **Find.** `find_references` for uses of a symbol. In Go it is
+   answered by gopls, one group per declaration (qualify with
+   `pkg.Name` or `Type.Method` to pick one). `query` for structural
+   matches, `search_code` for declarations by name or doc.
+3. **Transform.** `rename`, `add_parameter`, `remove_parameter`,
+   `migrate_pattern`, `rename_file`. Go renames and signature changes
+   go through gopls: an ambiguous name is refused with the candidates
+   listed rather than renamed everywhere. Previews are summaries (files
+   changed, first hunks); pass `diff="full"` for every hunk.
+4. **Apply.** `apply(confirm=true)` writes with backups. It refuses,
+   writing nothing, if a file would gain a syntax error.
+5. **Build.** Run the compiler or tests; `undo` reverts the last apply.
 
 Only one set of pending changes exists at a time. A new transform
 replaces any unapplied pending changes.
+
+**Tool surface.** By default the server registers the core set:
+`find_references`, `rename`, `add_parameter`, `remove_parameter`,
+`migrate_pattern`, `rename_file`, `query`, `search_code`, `apply`,
+`undo`, `parse`. The tools documented below beyond that set need the
+server started with `--all-tools` (or `SAWMILL_TOOLS=all`). See
+docs/tool-surface.md for why.
 
 ## Tool Reference
 

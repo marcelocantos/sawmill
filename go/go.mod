@@ -10,8 +10,10 @@ require (
 	github.com/mark3labs/mcp-go v0.47.0
 	github.com/odvcencio/gotreesitter v0.47.1
 	github.com/pmezard/go-difflib v1.0.0
-	golang.org/x/sys v0.43.0
+	golang.org/x/sys v0.51.0
+	golang.org/x/tools v0.54.0
 	gopkg.in/yaml.v3 v3.0.1
+	modernc.org/libc v1.70.0
 	modernc.org/quickjs v0.17.2
 	modernc.org/sqlite v1.48.1
 )
@@ -39,10 +41,11 @@ require (
 	github.com/spf13/cast v1.7.1 // indirect
 	github.com/xanzy/ssh-agent v0.3.3 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
-	golang.org/x/crypto v0.45.0 // indirect
-	golang.org/x/net v0.47.0 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
+	golang.org/x/mod v0.44.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
 	gopkg.in/warnings.v0 v0.1.2 // indirect
-	modernc.org/libc v1.70.0 // indirect
 	modernc.org/libquickjs v0.12.4 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect

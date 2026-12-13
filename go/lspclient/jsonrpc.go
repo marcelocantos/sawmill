@@ -5,6 +5,7 @@ package lspclient
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -68,8 +69,15 @@ func newConn(rwc io.ReadWriteCloser) *conn {
 	return c
 }
 
-// call sends a request and waits for a response.
+// call sends a request and waits for a response with no deadline. Prefer
+// callCtx: a server that never answers would hold the caller forever.
 func (c *conn) call(method string, params, result any) error {
+	return c.callCtx(context.Background(), method, params, result)
+}
+
+// callCtx sends a request and waits for its response, the connection's end,
+// or ctx's end, whichever comes first.
+func (c *conn) callCtx(ctx context.Context, method string, params, result any) error {
 	id := c.nextID.Add(1)
 	req := jsonrpcRequest{
 		JSONRPC: "2.0",
@@ -101,6 +109,11 @@ func (c *conn) call(method string, params, result any) error {
 		return nil
 	case <-c.done:
 		return fmt.Errorf("connection closed while waiting for %s response", method)
+	case <-ctx.Done():
+		c.pendingMu.Lock()
+		delete(c.pending, id)
+		c.pendingMu.Unlock()
+		return fmt.Errorf("waiting for %s response: %w", method, ctx.Err())
 	}
 }
 
@@ -145,7 +158,39 @@ func (c *conn) readLoop() {
 			return
 		}
 
-		// Try as response first (has "id" and "result"/"error").
+		// A message with a method is a request or notification from the
+		// server. Check that first: a server request carries an id too, and
+		// mistaking it for a response would hand it to whichever of our
+		// calls happens to share that id.
+		var probe struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(body, &probe)
+		if probe.Method != "" {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Params json.RawMessage `json:"params"`
+			}
+			if err := json.Unmarshal(body, &req); err != nil {
+				continue
+			}
+			if len(req.ID) > 0 && string(req.ID) != "null" {
+				// Servers block on some of their requests (gopls waits for
+				// workspace/configuration), so every one gets an answer.
+				go c.answerServerRequest(req.ID, req.Method, req.Params)
+				continue
+			}
+			var params any
+			_ = json.Unmarshal(req.Params, &params)
+			select {
+			case c.notifications <- &jsonrpcRequest{JSONRPC: "2.0", Method: req.Method, Params: params}:
+			default:
+				// Drop if notification buffer is full.
+			}
+			continue
+		}
+
 		var resp jsonrpcResponse
 		if err := json.Unmarshal(body, &resp); err == nil && resp.ID != nil {
 			c.pendingMu.Lock()
@@ -157,19 +202,31 @@ func (c *conn) readLoop() {
 			if ok {
 				ch <- &resp
 			}
-			continue
-		}
-
-		// Try as notification/request (has "method").
-		var req jsonrpcRequest
-		if err := json.Unmarshal(body, &req); err == nil && req.Method != "" {
-			select {
-			case c.notifications <- &req:
-			default:
-				// Drop if notification buffer is full.
-			}
 		}
 	}
+}
+
+// answerServerRequest replies to a server-initiated request. Sawmill offers
+// no client features, so the answers are the neutral ones: default settings
+// for each configuration item, and acceptance for registrations and
+// progress tokens.
+func (c *conn) answerServerRequest(id json.RawMessage, method string, params json.RawMessage) {
+	var result any
+	switch method {
+	case "workspace/configuration":
+		var p struct {
+			Items []json.RawMessage `json:"items"`
+		}
+		_ = json.Unmarshal(params, &p)
+		result = make([]any, len(p.Items))
+	case "workspace/workspaceFolders":
+		result = []any{}
+	}
+	_ = c.write(struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Result  any             `json:"result"`
+	}{"2.0", id, result})
 }
 
 func (c *conn) readHeaders() (int, error) {

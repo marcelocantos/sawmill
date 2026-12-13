@@ -124,6 +124,11 @@ func (h *Handler) Close() {
 // Returns (text, isError, err) where isError means a tool-level error
 // (returned to the user) vs err which is a transport/system error.
 func (h *Handler) Call(name string, args map[string]any) (string, bool, error) {
+	if name != "parse" {
+		if msg, failed := h.autoBind(name, args); failed {
+			return msg, true, nil
+		}
+	}
 	switch name {
 	case "parse":
 		return h.handleParse(args)
@@ -270,23 +275,39 @@ func (h *Handler) Call(name string, args map[string]any) (string, bool, error) {
 // creating one on first use. A nil ctx returns a transient handler.
 type HandlerResolver func(ctx context.Context) *Handler
 
-// RegisterTools registers every Sawmill tool with the given mcp-go server.
+// RegisterTools registers Sawmill's tools with the given mcp-go server: the
+// core set by default, every tool when AllToolsEnabled.
 // Each tool's handler resolves the per-session *Handler via resolve() and
 // dispatches by tool name through Handler.Call.
 func RegisterTools(srv *server.MCPServer, resolve HandlerResolver) {
-	for _, def := range Definitions() {
+	defs := CoreDefinitions()
+	if AllToolsEnabled() {
+		defs = Definitions()
+	}
+	for _, def := range defs {
 		name := def.Name
-		srv.AddTool(def, makeToolHandler(resolve, name))
+		srv.AddTool(def, makeToolHandler(srv, resolve, name))
 	}
 }
 
-func makeToolHandler(resolve HandlerResolver, name string) server.ToolHandlerFunc {
+func makeToolHandler(srv *server.MCPServer, resolve HandlerResolver, name string) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcpgo.CallToolRequest) (*mcpgo.CallToolResult, error) {
 		h := resolve(ctx)
 		if h == nil {
 			return mcpgo.NewToolResultError("no handler available for session"), nil
 		}
-		text, isError, err := h.Call(name, req.GetArguments())
+		args := req.GetArguments()
+		if args == nil {
+			args = map[string]any{}
+		}
+		// An unbound session with nothing in the call to bind from asks the
+		// client for its workspace roots, so a first call needs no parse.
+		if srv != nil && name != "parse" && h.unbound() && bindTarget(args) == "" {
+			if root := clientRoot(ctx, srv); root != "" {
+				args["root"] = root
+			}
+		}
+		text, isError, err := h.Call(name, args)
 		if err != nil {
 			return mcpgo.NewToolResultErrorFromErr("internal error", err), nil
 		}
@@ -301,6 +322,10 @@ func makeToolHandler(resolve HandlerResolver, name string) server.ToolHandlerFun
 // They are registered automatically by RegisterTools; exposed here for
 // introspection and testing.
 func Definitions() []mcpgo.Tool {
+	return decorate(rawDefinitions())
+}
+
+func rawDefinitions() []mcpgo.Tool {
 	return []mcpgo.Tool{
 		// parse
 		mcpgo.NewTool("parse",

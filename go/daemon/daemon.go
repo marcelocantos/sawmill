@@ -169,11 +169,10 @@ func New(version string) *Server {
 		// Initialize-time instructions: agents see this without calling
 		// get_agent_prompt. Keep short; full capability cards are languages.
 		mcpsrv.WithInstructions(
-			"Sawmill is an AST transform server. First call parse(path=...) to bind a project root. "+
-				"Before renaming or adding fields in an unfamiliar language, call languages(language=<id or ext>) "+
-				"for capability caveats (Bash rename is best-effort; SQL is dialect-agnostic; add_field is unavailable on Bash; "+
-				"AST merge is full only for Python and Go). Call languages with no argument to list all supported languages. "+
-				"Call get_agent_prompt for the full agent guide.",
+			"Sawmill does type-resolved references, renames, signature changes and structural rewrites. "+
+				"No setup call is needed: pass root=<project dir> or any absolute path. "+
+				"Go answers come from gopls. Transforms preview a summary; call apply to write (it refuses changes that do not parse), then build. "+
+				"Set SAWMILL_TOOLS=all on the server for the extended tool set.",
 		),
 	)
 

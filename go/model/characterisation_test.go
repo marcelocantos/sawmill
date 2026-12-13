@@ -29,9 +29,10 @@ var indexHeadWriters []*os.File
 const insideDebounce = 10 * time.Millisecond
 
 // TestCharacterisationManagerStaleRow records the index after a Modified event
-// that swallowed a delete inside one debounce window. Today's flush is
-// Modified, parseAndIndexFile returns on the ReadFile error, and the row stays.
-// A lone delete is the other cell: the path is gone.
+// that swallowed a delete inside one debounce window. The flush is Modified;
+// reparse finds the file gone and drops the row (until 🎯T118 the row stayed,
+// answering queries from a deleted file). A lone delete is the other cell:
+// the path is gone.
 func TestCharacterisationManagerStaleRow(t *testing.T) {
 	const original = "package main\n\ntype Widget struct{ w int }\n"
 
@@ -52,12 +53,8 @@ func TestCharacterisationManagerStaleRow(t *testing.T) {
 		}
 		time.Sleep(debounceSettle)
 
-		src, listed := storeSource(t, m, path)
-		if !listed {
-			t.Fatal("FileAccessors after Modified then Removed: path absent, want it listed")
-		}
-		if src != original {
-			t.Fatalf("indexed source = %q, want %q", src, original)
+		if _, listed := storeSource(t, m, path); listed {
+			t.Fatal("FileAccessors after Modified then Removed: path listed, want it dropped")
 		}
 	})
 

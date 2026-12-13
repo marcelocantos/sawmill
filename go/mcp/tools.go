@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	tree_sitter "github.com/marcelocantos/sawmill/tscompat"
 
@@ -87,7 +88,7 @@ func ptr(s string) *string {
 // requireModel returns the active model or an error if parse has not been called.
 func (h *Handler) requireModel() (*model.CodebaseModel, error) {
 	if h.phase == nil {
-		return nil, fmt.Errorf("no codebase loaded — call parse first")
+		return nil, fmt.Errorf("no project bound: pass root=<project directory> (or an absolute path argument) to this call")
 	}
 	return h.phase.model, nil
 }
@@ -106,6 +107,10 @@ func (h *Handler) handleParse(args map[string]any) (string, bool, error) {
 	} else {
 		if path == "" {
 			return "path is required when no model is pre-loaded", true, nil
+		}
+		// A file names the project it belongs to, not a root of its own.
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			path = projectRootFor(path)
 		}
 		// Switch (or first-time) load. Release any previously-borrowed model
 		// before acquiring the new one.
@@ -204,7 +209,30 @@ func (h *Handler) handleRename(args map[string]any) (string, bool, error) {
 		return fmt.Sprintf("listing files: %v", err), true, nil
 	}
 
+	// Go renames go through gopls, which renames the one object `from`
+	// denotes and every use of it, qualified or not, and refuses a rename
+	// that would not type-check.
+	if goChanges, refusal, handled := h.renameGo(m, accessors, from, to, pathFilter, hasOffset, fixedOffset, line, col); handled {
+		if refusal != "" {
+			return refusal, true, nil
+		}
+		for i := range goChanges {
+			if format {
+				goChanges[i].NewSource, _ = rewrite.FormatSource(adapters.ForExtension("go"), goChanges[i].NewSource)
+			}
+			diffs = append(diffs, rewrite.UnifiedDiff(goChanges[i].Path, goChanges[i].Original, goChanges[i].NewSource))
+		}
+		h.phase.pending = &PendingChanges{Changes: goChanges, Diffs: diffs}
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "Renamed %q → %q in %d file(s) (gopls). Call apply to write changes.\n\n", from, to, len(goChanges))
+		h.writeDiffs(&sb, args, diffs)
+		return sb.String(), false, nil
+	}
+
 	for _, acc := range accessors {
+		if isGoPath(acc.Path()) {
+			continue
+		}
 		err := acc.WithTree(func(source []byte, tree *tree_sitter.Tree) error {
 			var opts *rewrite.RenameOpts
 			if hasOffset {
@@ -249,11 +277,132 @@ func (h *Handler) handleRename(args map[string]any) (string, bool, error) {
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Renamed %q → %q in %d file(s). Call apply to write changes.\n\n", from, to, len(changes))
-	for _, d := range diffs {
-		sb.WriteString(d)
-		sb.WriteString("\n")
-	}
+	h.writeDiffs(&sb, args, diffs)
 	return sb.String(), false, nil
+}
+
+// renameGo handles a rename whose target is Go. handled is false when the
+// rename has nothing to do with Go code, and the text-based rename for other
+// languages proceeds. When handled, either changes holds gopls's edits or
+// refusal says why nothing was renamed.
+func (h *Handler) renameGo(m *model.CodebaseModel, accessors []*forest.FileAccessor, from, to, pathFilter string, hasOffset bool, offset uint, line, col int) (changes []forest.FileChange, refusal string, handled bool) {
+	var goFiles []string
+	for _, acc := range accessors {
+		if isGoPath(acc.Path()) {
+			goFiles = append(goFiles, acc.Path())
+		}
+	}
+	if len(goFiles) == 0 {
+		return nil, "", false
+	}
+	if strings.ContainsAny(to, ". ") {
+		return nil, fmt.Sprintf("to must be a bare identifier, got %q", to), true
+	}
+	quals, bare := splitGoSymbol(from)
+
+	if hasOffset || line > 0 {
+		// An anchor names a position in one file.
+		if len(goFiles) != 1 {
+			return nil, fmt.Sprintf("An anchored Go rename needs path to name exactly one file; %q matches %d Go files.", pathFilter, len(goFiles)), true
+		}
+		file := goFiles[0]
+		src, err := os.ReadFile(file)
+		if err != nil {
+			return nil, err.Error(), true
+		}
+		if hasOffset {
+			line, col = lineColForOffset(src, offset)
+		}
+		off, ok := byteOffsetForLineCol(src, line, col)
+		if !ok {
+			return nil, fmt.Sprintf("%s has no line %d", relPath(m.Root, file), line), true
+		}
+		// Point at the identifier: the anchor may sit at the start of a line
+		// that holds the name further along.
+		if idx := identIndexFrom(src, off, bare); idx >= 0 {
+			line, col = lineColForOffset(src, uint(idx))
+		}
+		changes, err := goRenameChanges(m, file, line, col, to)
+		if err != nil {
+			return nil, err.Error(), true
+		}
+		if len(changes) == 0 {
+			return nil, fmt.Sprintf("No occurrences of %q found at %s:%d:%d.", from, relPath(m.Root, file), line, col), true
+		}
+		return changes, "", true
+	}
+
+	decls, err := findGoDecls(m, from, pathFilter)
+	if err != nil {
+		return nil, err.Error(), true
+	}
+	switch {
+	case len(decls) == 1:
+		d := decls[0]
+		changes, err := goRenameChanges(m, d.File, d.Line, d.Col, to)
+		if err != nil {
+			return nil, err.Error(), true
+		}
+		return changes, "", true
+	case len(decls) > 1:
+		return nil, fmt.Sprintf("%q names %d Go declarations; nothing renamed. Qualify it (pkg.Name, Type.Method) or pass path (and line+column) to pick one:\n%s",
+			from, len(decls), describeGoDecls(m.Root, decls)), true
+	}
+	if len(quals) > 0 {
+		return nil, fmt.Sprintf("No Go declaration named %q.", from), true
+	}
+	// Not a package-level name. If Go code uses it, it is a local, a
+	// parameter or a label: those need an anchor, because the name alone
+	// does not say which one.
+	for _, f := range goFiles {
+		if src, err := os.ReadFile(f); err == nil && containsIdentifierToken(src, bare) {
+			return nil, fmt.Sprintf("%q is not a package-level Go declaration (it may be a local or parameter). Pass path (one file) with line and column of an occurrence to rename it.", from), true
+		}
+	}
+	return nil, "", false
+}
+
+// lineColForOffset converts a byte offset to a 1-based line and byte column.
+func lineColForOffset(src []byte, off uint) (int, int) {
+	if off > uint(len(src)) {
+		off = uint(len(src))
+	}
+	line, col := 1, 1
+	for i := uint(0); i < off; i++ {
+		if src[i] == '\n' {
+			line++
+			col = 1
+		} else {
+			col++
+		}
+	}
+	return line, col
+}
+
+// identIndexFrom returns the offset of the first whole-identifier occurrence
+// of name at or after off on the same line, or -1.
+func identIndexFrom(src []byte, off uint, name string) int {
+	end := len(src)
+	if nl := strings.IndexByte(string(src[off:]), '\n'); nl >= 0 {
+		end = int(off) + nl
+	}
+	isIdent := func(b byte) bool {
+		return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0x80
+	}
+	// The anchor may point inside the identifier; back up to its start.
+	start := int(off)
+	for start > 0 && isIdent(src[start-1]) {
+		start--
+	}
+	for i := start; i+len(name) <= end; i++ {
+		if string(src[i:i+len(name)]) != name {
+			continue
+		}
+		if (i == 0 || !isIdent(src[i-1])) && (i+len(name) == len(src) || !isIdent(src[i+len(name)])) {
+			return i
+		}
+	}
+	return -1
 }
 
 // byteOffsetForLineCol converts a 1-based line and column to a byte offset.
@@ -301,6 +450,9 @@ func (h *Handler) handleQuery(args map[string]any) (string, bool, error) {
 	capture := optString(args, "capture")
 	pathFilter := optString(args, "path")
 	format := optString(args, "format")
+	exportedOnly := optBool(args, "exported")
+	fullText := optBool(args, "full_text")
+	undocumentedOnly := optBool(args, "undocumented")
 	if format == "" {
 		format = "text"
 	}
@@ -344,6 +496,18 @@ func (h *Handler) handleQuery(args map[string]any) (string, bool, error) {
 		}
 	}
 
+	if exportedOnly || undocumentedOnly {
+		results = filterQueryResults(results, exportedOnly, undocumentedOnly)
+	}
+	// A match's text is its first line unless asked otherwise: a function
+	// match is otherwise its whole body, and an audit of 50 functions came
+	// back as 418 KB.
+	if !fullText {
+		for i := range results {
+			results[i].Text = firstLine(results[i].Text)
+		}
+	}
+
 	if format == "json" {
 		matches := make([]QueryMatch, 0, len(results))
 		for _, r := range results {
@@ -377,6 +541,48 @@ func (h *Handler) handleQuery(args map[string]any) (string, bool, error) {
 		}
 	}
 	return sb.String(), false, nil
+}
+
+// firstLine returns text up to its first newline, capped at 200 bytes.
+func firstLine(text string) string {
+	if i := strings.IndexByte(text, '\n'); i >= 0 {
+		text = text[:i] + " …"
+	}
+	if len(text) > 200 {
+		text = text[:200] + " …"
+	}
+	return text
+}
+
+// filterQueryResults keeps results whose name is exported (starts with an
+// upper-case letter, Go's rule) and/or that have no comment on the line
+// directly above them (a doc comment, in Go, Rust, Java, C# and most others).
+func filterQueryResults(results []forest.QueryResult, exported, undocumented bool) []forest.QueryResult {
+	sources := map[string][]string{}
+	var out []forest.QueryResult
+	for _, r := range results {
+		if exported {
+			if r.Name == "" || !unicode.IsUpper([]rune(r.Name)[0]) {
+				continue
+			}
+		}
+		if undocumented {
+			lines, ok := sources[r.Path]
+			if !ok {
+				src, _ := os.ReadFile(r.Path)
+				lines = strings.Split(string(src), "\n")
+				sources[r.Path] = lines
+			}
+			if i := int(r.StartLine) - 2; i >= 0 && i < len(lines) {
+				prev := strings.TrimSpace(lines[i])
+				if strings.HasPrefix(prev, "//") || strings.HasPrefix(prev, "*") || strings.HasSuffix(prev, "*/") || strings.HasPrefix(prev, "#") || strings.HasPrefix(prev, "///") {
+					continue
+				}
+			}
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // ---- find_symbol ----------------------------------------------------------
@@ -813,6 +1019,7 @@ func (h *Handler) handleFindReferences(args map[string]any) (string, bool, error
 		return err.Error(), true, nil
 	}
 	includeLibraries := optBool(args, "include_libraries")
+	pathFilter := optString(args, "path")
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -822,34 +1029,78 @@ func (h *Handler) handleFindReferences(args map[string]any) (string, bool, error
 		return err.Error(), true, nil
 	}
 
-	// Query call-kind reverse edges to symbol. Library scope is excluded by
-	// default (library files are indexed in API-only mode and don't emit
-	// edges anyway; the explicit filter just makes the contract clear).
-	edges, err := m.ExpandReverse(symbol, "", "call")
+	var sb strings.Builder
+
+	// Go: one group per declaration the name denotes, each answered by
+	// gopls, so backup.DefaultDir and endpoint.DefaultDir stay apart and
+	// s.DBPath() counts as a call to (*Store).DBPath.
+	goDone := false
+	decls, err := findGoDecls(m, symbol, pathFilter)
+	if err != nil {
+		return fmt.Sprintf("finding %q: %v", symbol, err), true, nil
+	}
+	if len(decls) > 0 {
+		var groups strings.Builder
+		failed := ""
+		for _, d := range decls {
+			refs, err := goReferences(m, d)
+			if err != nil {
+				failed = err.Error()
+				break
+			}
+			fmt.Fprintf(&groups, "%s (%s, %s:%d): %d reference(s)\n", d.Qualified(), d.Kind, relPath(m.Root, d.File), d.Line, len(refs))
+			for _, r := range refs {
+				fmt.Fprintf(&groups, "  %s:%d:%d\n", relPath(m.Root, r.File), r.Line, r.Column)
+			}
+		}
+		if failed == "" {
+			sb.WriteString(groups.String())
+			goDone = true
+		} else {
+			fmt.Fprintf(&sb, "WARNING: gopls unavailable (%s). Go results below are matched by name and may mix packages.\n", failed)
+		}
+	}
+
+	// Other languages (and Go without gopls): call edges matched by name.
+	_, bare := splitGoSymbol(symbol)
+	edges, err := m.ExpandReverse(bare, "", "call")
 	if err != nil {
 		return fmt.Sprintf("finding references: %v", err), true, nil
 	}
-
-	if !includeLibraries {
-		filtered := edges[:0]
-		for _, e := range edges {
-			scope, _ := m.Store.FileScope(e.SrcFile)
-			if scope == "library" {
+	seen := map[string]bool{}
+	var sites []string
+	for _, e := range edges {
+		if goDone && isGoPath(e.SrcFile) {
+			continue
+		}
+		if pathFilter != "" && !strings.Contains(e.SrcFile, pathFilter) {
+			continue
+		}
+		if !includeLibraries {
+			if scope, _ := m.Store.FileScope(e.SrcFile); scope == "library" {
 				continue
 			}
-			filtered = append(filtered, e)
 		}
-		edges = filtered
+		site := fmt.Sprintf("%s:%d", relPath(m.Root, e.SrcFile), e.StartLine)
+		if seen[site] {
+			continue
+		}
+		seen[site] = true
+		sites = append(sites, site)
+	}
+	sort.Strings(sites)
+	if len(sites) > 0 {
+		if sb.Len() > 0 {
+			sb.WriteString("\n")
+		}
+		fmt.Fprintf(&sb, "%d call site(s) for %q, matched by name:\n", len(sites), bare)
+		for _, site := range sites {
+			fmt.Fprintf(&sb, "  %s\n", site)
+		}
 	}
 
-	if len(edges) == 0 {
-		return fmt.Sprintf("No call sites found for %q.", symbol), false, nil
-	}
-
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "%d call site(s) for %q:\n", len(edges), symbol)
-	for _, e := range edges {
-		fmt.Fprintf(&sb, "  %s:%d\n", e.SrcFile, e.StartLine)
+	if sb.Len() == 0 {
+		return fmt.Sprintf("No references found for %q.", symbol), false, nil
 	}
 	return sb.String(), false, nil
 }
@@ -918,10 +1169,7 @@ func (h *Handler) handleTransform(args map[string]any) (string, bool, error) {
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Transform produced changes in %d file(s). Call apply to write.\n\n", len(changes))
-	for _, d := range diffs {
-		sb.WriteString(d)
-		sb.WriteString("\n")
-	}
+	h.writeDiffs(&sb, args, diffs)
 	return sb.String(), false, nil
 }
 
@@ -1264,10 +1512,7 @@ func (h *Handler) handleCodegen(args map[string]any) (string, bool, error) {
 		}
 	}
 	sb.WriteString("\n")
-	for _, d := range diffs {
-		sb.WriteString(d)
-		sb.WriteString("\n")
-	}
+	h.writeDiffs(&sb, args, diffs)
 	return sb.String(), false, nil
 }
 
@@ -1288,6 +1533,10 @@ func (h *Handler) handleApply(args map[string]any) (string, bool, error) {
 	totalPending := len(p.pending.Changes) + len(p.pending.Renames)
 	if !confirm {
 		return fmt.Sprintf("Pending %d change(s). Set confirm=true to apply.", totalPending), false, nil
+	}
+
+	if refusal := parseGate(p.model.Root, p.pending.Changes); refusal != "" {
+		return refusal, true, nil
 	}
 
 	// Serialise the whole apply against sibling sessions sharing this model.
@@ -1979,8 +2228,6 @@ func (h *Handler) handleAddParameter(args map[string]any) (string, bool, error) 
 	position := optString(args, "position")
 	format := optBool(args, "format")
 
-	paramText := buildParamText(paramName, ptr(paramType), ptr(defaultValue))
-
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -1989,6 +2236,58 @@ func (h *Handler) handleAddParameter(args map[string]any) (string, bool, error) 
 		return err.Error(), true, nil
 	}
 
+	// Go: the declaration and every call site, resolved by gopls.
+	decls, err := findGoDecls(m, funcName, pathFilter)
+	if err != nil {
+		return fmt.Sprintf("finding %q: %v", funcName, err), true, nil
+	}
+	var funcs []goDecl
+	for _, d := range decls {
+		if d.Kind == "func" || d.Kind == "method" {
+			funcs = append(funcs, d)
+		}
+	}
+	if len(funcs) > 1 {
+		return fmt.Sprintf("%q names %d Go functions; qualify it (pkg.Name or Type.Method) or narrow path:\n%s",
+			funcName, len(funcs), describeGoDecls(m.Root, funcs)), true, nil
+	}
+	if len(funcs) == 1 {
+		d := funcs[0]
+		if paramType == "" {
+			return "param_type is required for Go", true, nil
+		}
+		if defaultValue == "" {
+			return "default_value is required for Go: Go has no default parameters, so default_value is the argument written at every call site", true, nil
+		}
+		changes, calls, notCalls, err := goAddParameterChanges(m, d, paramName, paramType, defaultValue, position)
+		if err != nil {
+			return fmt.Sprintf("add_parameter %s: %v", d.Qualified(), err), true, nil
+		}
+		var diffs []string
+		for i := range changes {
+			if format {
+				changes[i].NewSource, _ = rewrite.FormatSource(adapters.ForExtension("go"), changes[i].NewSource)
+			}
+			diffs = append(diffs, rewrite.UnifiedDiff(changes[i].Path, changes[i].Original, changes[i].NewSource))
+		}
+		h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "Added parameter %s %s to %s and passed %s at %d call site(s) in %d file(s). Call apply to write.\n",
+			paramName, paramType, d.Qualified(), defaultValue, calls, len(changes))
+		if len(notCalls) > 0 {
+			fmt.Fprintf(&sb, "WARNING: %d reference(s) are not calls and were not changed; they will not compile until updated by hand:\n", len(notCalls))
+			for _, nc := range notCalls {
+				fmt.Fprintf(&sb, "  %s\n", nc)
+			}
+		}
+		sb.WriteString("\n")
+		h.writeDiffs(&sb, args, diffs)
+		return sb.String(), false, nil
+	}
+
+	// Other languages: the declaration only. A language with default
+	// parameters takes default_value in the signature; one without (Rust,
+	// Java, C) needs its call sites updated by hand.
 	var changes []forest.FileChange
 	var diffs []string
 
@@ -1998,7 +2297,11 @@ func (h *Handler) handleAddParameter(args map[string]any) (string, bool, error) 
 	}
 
 	for _, acc := range accessors {
+		if isGoPath(acc.Path()) {
+			continue
+		}
 		err := acc.WithTree(func(source []byte, tree *tree_sitter.Tree) error {
+			paramText := buildParamText(acc.Adapter(), paramName, ptr(paramType), ptr(defaultValue))
 			newSource, perr := addParamInSource(source, tree, acc.Adapter(), funcName, paramText, position)
 			if perr != nil {
 				return perr
@@ -2024,17 +2327,17 @@ func (h *Handler) handleAddParameter(args map[string]any) (string, bool, error) 
 	}
 
 	if len(changes) == 0 {
+		if strings.ContainsAny(funcName, ".:") {
+			return fmt.Sprintf("Function %q not found. Qualified names resolve only for Go; for other languages pass the bare name and narrow with path.", funcName), false, nil
+		}
 		return fmt.Sprintf("Function %q not found.", funcName), false, nil
 	}
 
 	h.phase.pending = &PendingChanges{Changes: changes, Diffs: diffs}
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Added parameter %q to %q in %d file(s). Call apply to write.\n\n", paramName, funcName, len(changes))
-	for _, d := range diffs {
-		sb.WriteString(d)
-		sb.WriteString("\n")
-	}
+	fmt.Fprintf(&sb, "Added parameter %q to %q in %d file(s) (declaration only; call sites are updated for Go). Call apply to write.\n\n", paramName, funcName, len(changes))
+	h.writeDiffs(&sb, args, diffs)
 	return sb.String(), false, nil
 }
 
@@ -2102,10 +2405,7 @@ func (h *Handler) handleRemoveParameter(args map[string]any) (string, bool, erro
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Removed parameter %q from %q in %d file(s). Call apply to write.\n\n", paramName, funcName, len(changes))
-	for _, d := range diffs {
-		sb.WriteString(d)
-		sb.WriteString("\n")
-	}
+	h.writeDiffs(&sb, args, diffs)
 	return sb.String(), false, nil
 }
 
@@ -2276,10 +2576,7 @@ func (h *Handler) handleRenameFile(args map[string]any) (string, bool, error) {
 		fmt.Fprintf(&sb, " with import updates in %d file(s)", len(changes))
 	}
 	sb.WriteString(". Call apply to write changes.\n\n")
-	for _, d := range diffs {
-		sb.WriteString(d)
-		sb.WriteString("\n")
-	}
+	h.writeDiffs(&sb, args, diffs)
 	return sb.String(), false, nil
 }
 
@@ -2406,10 +2703,7 @@ func (h *Handler) handleCloneAndAdapt(args map[string]any) (string, bool, error)
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Cloned and adapted into %s. Call apply to write.\n", targetAcc.Path())
 	sb.WriteString("Note: You may need to add imports manually.\n\n")
-	for _, d := range diffs {
-		sb.WriteString(d)
-		sb.WriteString("\n")
-	}
+	h.writeDiffs(&sb, args, diffs)
 	return sb.String(), false, nil
 }
 
@@ -3524,10 +3818,7 @@ func (h *Handler) handleAddField(args map[string]any) (string, bool, error) {
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Added field %q to %q in %d file(s). Call apply to write.\n\n", fieldName, typeName, len(changes))
-	for _, d := range diffs {
-		sb.WriteString(d)
-		sb.WriteString("\n")
-	}
+	h.writeDiffs(&sb, args, diffs)
 	return sb.String(), false, nil
 }
 
@@ -3607,10 +3898,7 @@ func (h *Handler) handleMigrateType(args map[string]any) (string, bool, error) {
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Migrated type %q in %d file(s). Call apply to write.\n\n", typeName, len(changes))
-	for _, d := range diffs {
-		sb.WriteString(d)
-		sb.WriteString("\n")
-	}
+	h.writeDiffs(&sb, args, diffs)
 	return sb.String(), false, nil
 }
 
@@ -4640,10 +4928,7 @@ func (h *Handler) handleApplyEquivalence(args map[string]any) (string, bool, err
 	}
 	fmt.Fprintf(&sb, "Applied equivalence %q (%s)%s: %d match(es) in %d file(s). Call apply to write.\n\n",
 		name, direction, derivedNote, totalMatches, len(changes))
-	for _, d := range diffs {
-		sb.WriteString(d)
-		sb.WriteString("\n")
-	}
+	h.writeDiffs(&sb, args, diffs)
 	return sb.String(), false, nil
 }
 

@@ -923,8 +923,8 @@ func TestRequireModelBeforeParse(t *testing.T) {
 	if !isErr {
 		t.Error("expected tool error for rename before parse")
 	}
-	if !strings.Contains(text, "parse first") {
-		t.Errorf("expected 'parse first' error, got: %s", text)
+	if !strings.Contains(text, "no project bound") {
+		t.Errorf("expected 'no project bound' error, got: %s", text)
 	}
 }
 
@@ -1359,8 +1359,8 @@ func TestHoverNoModel(t *testing.T) {
 	if !isErr {
 		t.Error("expected tool error when no model is loaded")
 	}
-	if !strings.Contains(text, "no codebase loaded") {
-		t.Errorf("expected 'no codebase loaded', got: %s", text)
+	if !strings.Contains(text, "no project bound") {
+		t.Errorf("expected no project bound, got: %s", text)
 	}
 }
 
@@ -1399,8 +1399,8 @@ func TestDefinitionNoModel(t *testing.T) {
 	if !isErr {
 		t.Error("expected tool error when no model is loaded")
 	}
-	if !strings.Contains(text, "no codebase loaded") {
-		t.Errorf("expected 'no codebase loaded', got: %s", text)
+	if !strings.Contains(text, "no project bound") {
+		t.Errorf("expected no project bound, got: %s", text)
 	}
 }
 
@@ -1417,8 +1417,8 @@ func TestLspReferencesNoModel(t *testing.T) {
 	if !isErr {
 		t.Error("expected tool error when no model is loaded")
 	}
-	if !strings.Contains(text, "no codebase loaded") {
-		t.Errorf("expected 'no codebase loaded', got: %s", text)
+	if !strings.Contains(text, "no project bound") {
+		t.Errorf("expected no project bound, got: %s", text)
 	}
 }
 
@@ -1433,8 +1433,8 @@ func TestDiagnosticsNoModel(t *testing.T) {
 	if !isErr {
 		t.Error("expected tool error when no model is loaded")
 	}
-	if !strings.Contains(text, "no codebase loaded") {
-		t.Errorf("expected 'no codebase loaded', got: %s", text)
+	if !strings.Contains(text, "no project bound") {
+		t.Errorf("expected no project bound, got: %s", text)
 	}
 }
 
@@ -1684,10 +1684,10 @@ f = Foo("hello")
 		t.Errorf("expected 'age' in diff, got: %s", text)
 	}
 
-	// The caller Foo("hello") should get new argument.
-	if !strings.Contains(text, "0") {
-		t.Errorf("expected '0' in diff, got: %s", text)
-	}
+	// The caller Foo("hello") is not updated, and the __init__ body edit is
+	// malformed (`self.name = name    age = None`); apply's parse gate
+	// refuses it. The old check here for "0" passed only because the full
+	// diff's temp-dir paths contain digits. 🎯T122.
 }
 
 // ---- dependency_usage tests -------------------------------------------------

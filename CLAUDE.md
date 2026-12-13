@@ -35,7 +35,7 @@ changes.
 ```
 go/
   cmd/sawmill/main.go — CLI entry point (serve, version)
-  mcp/              — MCP server (68 tools)
+  mcp/              — MCP server (68 tools; 11 core registered by default, surface.go)
     server.go       — Per-session Handler + tool registration with mcp-go
     tools.go        — All tool handler implementations
     helpers.go      — Batch transform helpers, parameter editing
@@ -81,8 +81,13 @@ Restart it with `launchctl kickstart -k gui/$(id -u)/com.marcelocantos.sawmill`
 (or `svc restart sawmill` where the `svc` helper is installed). Keep tree
 builds on another address.
 
-Each MCP session must call `parse(path=...)` once to bind itself to a
-project root. The server lazily loads and shares a `CodebaseModel` per
+A session binds to a project root on its first call: from a `root`
+argument, an absolute path argument, the client's MCP roots, or an
+explicit `parse` (mcp/bind.go). Every call first refreshes files whose
+mtime moved (model.Refresh), so answers never trail an outside edit.
+Go references, rename and add_parameter are answered by gopls through
+lspclient (mcp/gosem.go); apply refuses changes that add syntax errors
+(mcp/apply_gate.go). The server lazily loads and shares a `CodebaseModel` per
 unique project root via `modelpool.Pool` — multiple sessions targeting
 the same root amortise parsing cost.
 

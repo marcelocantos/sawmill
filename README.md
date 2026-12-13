@@ -4,11 +4,12 @@ Sawmill is an MCP server that models a codebase as a forest of Concrete
 Syntax Trees and exposes safe, programmable, multi-language structural
 transformations to AI coding agents.
 
-Agents request refactoring operations — renames, structural transforms,
-code generation — without repeatedly processing or regenerating large
-volumes of source code in their context windows. Sawmill handles the
-mechanical rewriting deterministically, producing minimal, git-diff-friendly
-changes that preserve formatting, comments, and whitespace.
+Agents request refactoring operations — renames, signature changes,
+structural rewrites — and Sawmill does the mechanical rewriting
+deterministically, producing minimal, git-diff-friendly changes that
+preserve formatting, comments, and whitespace. In Go, names are resolved
+by gopls, so a rename or reference search follows packages and types, not
+text.
 
 ## Features
 
@@ -146,7 +147,7 @@ AI Agent ──HTTP──▶ sawmill serve (HTTP MCP server, port 8765)
                        │    ├─ Store (SQLite)
                        │    └─ Watcher (fsnotify)
                        ├─ GitIndex (lazy AST snapshots per commit)
-                       └─ MCP Server (68 tools, streamable HTTP)
+                       └─ MCP Server (11 core tools, 68 with --all-tools)
 ```
 
 - `sawmill serve` is the HTTP MCP server, listening on `127.0.0.1:8765`
@@ -163,8 +164,16 @@ AI Agent ──HTTP──▶ sawmill serve (HTTP MCP server, port 8765)
 
 ## MCP tools
 
-68 tools, grouped by purpose. Every transform returns a diff preview;
-call `apply` to write changes, `undo` to revert.
+68 tools, grouped by purpose. By default the server registers only the
+core set an agent editing code reaches for — `find_references`, `rename`,
+`add_parameter`, `remove_parameter`, `migrate_pattern`, `rename_file`,
+`query`, `search_code`, `apply`, `undo`, `parse` — and the rest with
+`sawmill serve --all-tools` or `SAWMILL_TOOLS=all` (usage evidence in
+[docs/tool-surface.md](docs/tool-surface.md)). No tool needs a prior
+`parse`: pass `root` or any absolute path. Go references, renames and
+signature changes are answered by gopls. Every transform returns a
+summary preview (`diff="full"` for every hunk); call `apply` to write
+changes (it refuses changes that would not parse), `undo` to revert.
 
 **Discovery & navigation**
 

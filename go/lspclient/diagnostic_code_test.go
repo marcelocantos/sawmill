@@ -68,7 +68,7 @@ func TestParseDiagnosticsNotificationCodeAndSource(t *testing.T) {
 			},
 		},
 	}
-	diags := parseDiagnosticsNotification(params, targetURI, "/tmp/x.go")
+	diags, _, _ := parseDiagnosticsNotification(params, targetURI, "/tmp/x.go")
 	if len(diags) != 3 {
 		t.Fatalf("got %d diagnostics, want 3", len(diags))
 	}
@@ -108,7 +108,7 @@ func TestParseDiagnosticsFiltersByURI(t *testing.T) {
 			},
 		},
 	}
-	diags := parseDiagnosticsNotification(params, "file:///tmp/x.go", "/tmp/x.go")
+	diags, _, _ := parseDiagnosticsNotification(params, "file:///tmp/x.go", "/tmp/x.go")
 	if len(diags) != 0 {
 		t.Errorf("got %d diagnostics for non-matching URI; want 0", len(diags))
 	}

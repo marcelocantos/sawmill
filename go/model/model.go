@@ -92,6 +92,10 @@ type CodebaseModel struct {
 	// stopped is closed when the manager goroutine exits.
 	stopped    chan struct{}
 	storeLease *os.File
+	// refreshMu serialises Refresh; seen is the modification time of every
+	// indexable file at the last Refresh (nil until the first).
+	refreshMu sync.Mutex
+	seen      map[string]time.Time
 	// closeOnce runs shutdown once. A second Close returns closeErr.
 	closeOnce sync.Once
 	closeErr  error
@@ -587,7 +591,72 @@ func (m *CodebaseModel) reparse(path string) {
 	if m.Cache != nil {
 		m.Cache.Evict(path)
 	}
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		_ = m.Store.RemoveFile(path)
+		return
+	}
 	m.parseAndIndexFile(path)
+}
+
+// Refresh brings the store up to date with the disk before a query. The
+// watcher catches up eventually, but only after its debounce window, and a
+// query inside that window answered from old bytes: a migrate run straight
+// after `git checkout` matched 48 of 65 sites. Refresh stats every
+// indexable file, re-parses the ones whose modification time moved, drops
+// the deleted ones, and returns once the store reflects the disk.
+func (m *CodebaseModel) Refresh() {
+	if m.reindex == nil || m.Scope == nil {
+		return // ephemeral model: its forest is the source of truth
+	}
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+
+	now := map[string]time.Time{}
+	_ = filepath.WalkDir(m.Root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path != m.Root && m.Scope.ShouldSkipDir(path) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		ext := strings.TrimPrefix(filepath.Ext(path), ".")
+		if ext == "" || adapters.ForExtension(ext) == nil {
+			return nil
+		}
+		if m.Scope.Classify(path, false) == scope.Ignored {
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			now[path] = info.ModTime()
+		}
+		return nil
+	})
+
+	if m.seen == nil {
+		seen, err := m.Store.TrackedMtimes()
+		if err != nil {
+			return
+		}
+		m.seen = seen
+	}
+	var changed []string
+	for path, mt := range now {
+		if old, ok := m.seen[path]; !ok || !old.Equal(mt) {
+			changed = append(changed, path)
+		}
+	}
+	for path := range m.seen {
+		if _, ok := now[path]; !ok {
+			changed = append(changed, path)
+		}
+	}
+	m.seen = now
+	if len(changed) > 0 {
+		m.ReindexNow(changed)
+	}
 }
 
 // applyEvent updates the store and cache for a single file event.

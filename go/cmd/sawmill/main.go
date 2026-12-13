@@ -83,7 +83,12 @@ func runServe(args []string) {
 	addr := fs.String("addr", paths.DefaultListenAddr, "HTTP listen address")
 	debugAddr := fs.String("debug-addr", paths.DefaultDebugAddr,
 		"diagnostics (pprof) listen address; empty to disable")
+	allTools := fs.Bool("all-tools", false,
+		"register every tool, not only the core set (same as "+mcp.AllToolsEnv+"=all)")
 	fs.Parse(args) //nolint:errcheck
+	if *allTools {
+		os.Setenv(mcp.AllToolsEnv, "all") //nolint:errcheck
+	}
 
 	daemon.StartDebugServer(*debugAddr)
 
@@ -109,7 +114,7 @@ func printAgentHelp() {
 	fmt.Printf(`sawmill %s — HTTP MCP server for AST-level multi-language code transformations
 
 USAGE
-  sawmill serve [--addr HOST:PORT] [--debug-addr HOST:PORT]
+  sawmill serve [--all-tools] [--addr HOST:PORT] [--debug-addr HOST:PORT]
                             Start the HTTP MCP server. Default address is
                             %s. The streamable HTTP MCP transport is
                             served at /mcp. Diagnostics (pprof) are served on
