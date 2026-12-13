@@ -206,20 +206,28 @@ func TestWatcherRefreshesCentralSymbols(t *testing.T) {
 	write("OldTarget")
 	c := dialClient(t, startServer(t))
 	callTool(t, c, "parse", map[string]any{"path": root})
+	if got := callTool(t, c, "search_code", map[string]any{"query": "OldTarget"}); !strings.Contains(got, "OldTarget") {
+		t.Fatalf("cold search: %s", got)
+	}
 	top := func() string { return callTool(t, c, "central_symbols", map[string]any{"limit": 1}) }
-	if got := top(); !strings.Contains(got, "OldTarget") {
-		t.Fatal(got)
+	waitFor := func(name string) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			got := top()
+			if strings.Contains(got, name) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("waiting for %s, got %s", name, got)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 	}
+	if got := top(); strings.Contains(got, "OldTarget") {
+		t.Fatalf("parse blocked for initial ranks: %s", got)
+	}
+	waitFor("OldTarget")
 	write("NewTarget")
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		got := top()
-		if strings.Contains(got, "NewTarget") && !strings.Contains(got, "OldTarget") {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("stale ranks: %s", got)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	waitFor("NewTarget")
 }

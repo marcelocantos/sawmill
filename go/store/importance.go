@@ -43,7 +43,7 @@ type rankMap map[int64]float64
 type rankCache struct {
 	current    atomic.Pointer[rankMap]
 	compute    sync.Mutex // only refreshes serialize, never readers or indexers
-	dirty      atomic.Bool
+	dirtySince atomic.Pointer[time.Time]
 	retryAfter atomic.Pointer[time.Time]
 	changed    chan struct{}
 	ctx        context.Context
@@ -78,8 +78,15 @@ func (s *Store) pinRanks() int64 {
 	return key
 }
 
+// ScheduleImportance queues a refresh even after a warm load with no
+// changed files. Scores live in memory, so a reopened store needs a pass.
+func (s *Store) ScheduleImportance() { s.graphChanged() }
+
 func (s *Store) graphChanged() {
-	s.ranks.dirty.Store(true)
+	if s.ranks.dirtySince.Load() == nil {
+		now := time.Now()
+		s.ranks.dirtySince.CompareAndSwap(nil, &now)
+	}
 	select {
 	case s.ranks.changed <- struct{}{}:
 	default:
@@ -87,6 +94,7 @@ func (s *Store) graphChanged() {
 }
 
 const (
+	rankMaxDelay = 30 * time.Second
 	rankQuiet    = 2 * time.Second
 	rankInterval = 10 * time.Second
 	rankRetry    = time.Minute
@@ -105,7 +113,12 @@ func (s *Store) rankLoop() {
 			}
 			return
 		case <-s.ranks.changed:
-			delay := max(rankQuiet, time.Until(earliest))
+			since := s.ranks.dirtySince.Load()
+			if since == nil {
+				continue
+			}
+			// Further edits may move the quiet deadline, never the burst deadline.
+			delay := max(min(rankQuiet, time.Until(since.Add(rankMaxDelay))), time.Until(earliest))
 			if retry := s.ranks.retryAfter.Load(); retry != nil {
 				delay = max(delay, time.Until(*retry))
 			}
@@ -122,7 +135,7 @@ func (s *Store) rankLoop() {
 				tick = timer.C
 				continue
 			}
-			if !s.ranks.dirty.Load() {
+			if s.ranks.dirtySince.Load() == nil {
 				continue
 			}
 			earliest = time.Now().Add(rankInterval)
@@ -138,7 +151,8 @@ func (s *Store) rankLoop() {
 func (s *Store) RecomputeImportance() (err error) {
 	s.ranks.compute.Lock()
 	defer s.ranks.compute.Unlock()
-	s.ranks.dirty.Store(false)
+	// Edits during the scan start the next burst and cannot be lost.
+	s.ranks.dirtySince.Store(nil)
 	defer func() {
 		if err != nil {
 			retry := time.Now().Add(rankRetry)

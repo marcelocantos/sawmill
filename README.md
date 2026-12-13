@@ -342,16 +342,21 @@ On macOS and Linux, `sawmill serve` checks for unused stores at startup
 and every 24 hours. Run `sawmill prune --dry-run` to preview the same
 candidates or `sawmill prune` to remove them. Each removal is logged.
 
-Only closed indexes under ~/.sawmill/stores whose directory and databases
-have been idle for 30 days qualify. Opening a project refreshes its age.
-Active stores, unexpected files, unreadable stores and stores with saved
-recipes, conventions, invariants, equivalences, fixes, concepts or paid
-symbol summaries are preserved. SQLite recovers abandoned write-ahead
-logs under an exclusive directory lock. Any remaining sidecar prevents
-removal. Dry runs recover private copies. Backups live separately.
-Opening an expired project rebuilds its indexes.
+Closed indexes expire after 30 idle days. Opening a project refreshes its
+age. A missing project under the system temporary directory qualifies at
+the next sweep regardless of age, provided its path matches the store hash.
+Legacy empty stores without a recoverable path keep the ordinary grace period.
 
-Watcher edits commit per file in WAL mode. After two quiet seconds the
-daemon refreshes PageRank in the background, at most once every ten
-seconds. Searches use the last complete snapshot or zero rank if none
-is available. A failed refresh is logged and retried after a minute.
+Active stores, unexpected files, unreadable stores and stores with saved
+recipes, conventions, invariants, equivalences, fixes, concepts or symbol
+summaries are preserved. SQLite recovers abandoned write-ahead logs under
+an exclusive directory lock. Remaining sidecars prevent removal. Previews
+read checkpointed stores directly and inspect pending WAL data on private
+snapshots (copy-on-write on APFS). An open SQLite handle can still prevent
+removal. Backups live separately.
+
+Watcher edits commit per file in WAL mode. Loading a project queues the
+initial PageRank calculation. Searches use zero rank until the first
+snapshot is ready, then the last complete snapshot. Refreshes start after
+two quiet seconds or 30 seconds of continuous edits, no more often than
+every ten seconds. Failed refreshes are logged and retried after a minute.

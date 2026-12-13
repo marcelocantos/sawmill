@@ -10,11 +10,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -117,9 +117,7 @@ func pruneOne(dir string, cutoff time.Time, dry bool) error {
 	if err != nil {
 		return err
 	}
-	if !info.ModTime().Before(cutoff) {
-		return nil
-	}
+	expired := info.ModTime().Before(cutoff)
 	current, err := os.Lstat(dir)
 	if err != nil {
 		return err
@@ -131,7 +129,7 @@ func pruneOne(dir string, cutoff time.Time, dry bool) error {
 	if err != nil {
 		return err
 	}
-	var store, git, gitSidecar bool
+	var store, git, gitSidecar, wal bool
 	for _, e := range entries {
 		switch e.Name() {
 		case "store.db":
@@ -148,7 +146,11 @@ func pruneOne(dir string, cutoff time.Time, dry bool) error {
 		if err != nil {
 			return err
 		}
-		if !st.Mode().IsRegular() || !st.ModTime().Before(cutoff) {
+		if e.Name() == "store.db-wal" {
+			wal = st.Size() > 0
+		}
+		expired = expired && st.ModTime().Before(cutoff)
+		if !st.Mode().IsRegular() {
 			return nil
 		}
 	}
@@ -156,37 +158,29 @@ func pruneOne(dir string, cutoff time.Time, dry bool) error {
 		return nil
 	}
 	path := filepath.Join(dir, "store.db")
-	// A read-only WAL connection can still write shared memory. Recover
-	// copies for previews so even the original sidecars remain untouched.
-	inspect := dir
-	if dry {
-		tmp, err := os.MkdirTemp("", "sawmill-prune-*")
-		if err != nil {
+	// Never open a recent non-temporary store for recovery. For legacy
+	// stores the root hash can be matched against ancestors of a tracked file.
+	if !expired || dry {
+		eligible, err := inspectCandidate(path, expired, wal)
+		if err != nil || !eligible {
 			return err
 		}
-		defer os.RemoveAll(tmp)
-		inspect = tmp
-		for _, e := range entries {
-			name := e.Name()
-			if name == "store.db-shm" || name == "gitindex.db-shm" {
-				continue
-			}
-			if err := copyForPreview(filepath.Join(dir, name), filepath.Join(tmp, name)); err != nil {
-				return err
-			}
-		}
 	}
-	saved, err := recoverIndex(filepath.Join(inspect, "store.db"), true)
+	if dry {
+		log.Printf("sawmill: would prune %s (may be skipped if held open)", dir)
+		return nil
+	}
+	saved, err := recoverIndex(path, true)
 	if err != nil || saved {
 		return err
 	}
 	if git {
-		if busy, err := recoverIndex(filepath.Join(inspect, "gitindex.db"), false); err != nil || busy {
+		if busy, err := recoverIndex(filepath.Join(dir, "gitindex.db"), false); err != nil || busy {
 			return err
 		}
 	}
 	// Another SQLite client may still own the WAL. Never unlink sidecars.
-	remaining, err := os.ReadDir(inspect)
+	remaining, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
@@ -195,10 +189,7 @@ func pruneOne(dir string, cutoff time.Time, dry bool) error {
 			return nil
 		}
 	}
-	if dry {
-		log.Printf("sawmill: would prune %s", dir)
-		return nil
-	}
+
 	if git {
 		if err := os.Remove(filepath.Join(dir, "gitindex.db")); err != nil {
 			return err
@@ -210,23 +201,87 @@ func pruneOne(dir string, cutoff time.Time, dry bool) error {
 	if err := os.Remove(dir); err != nil {
 		return err
 	}
-	log.Printf("sawmill: pruned %s (unused for %s)", dir, retention)
+	log.Printf("sawmill: pruned %s", dir)
 	return nil
 }
 
-func copyForPreview(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
+func inspectCandidate(path string, expired, wal bool) (eligible bool, err error) {
+	hash := filepath.Base(filepath.Dir(path))
+	query := "mode=ro&immutable=1"
+	if wal {
+		// SQLite mode=ro still updates the SHM file. Use private, same-volume
+		// snapshots only for pending WAL data. Never duplicate the git index.
+		tmp, err := os.MkdirTemp("", "sawmill-inspect-*")
+		if err != nil {
+			return false, err
+		}
+		defer os.RemoveAll(tmp)
+		snapshot := filepath.Join(tmp, "store.db")
+		for _, suffix := range []string{"", "-wal"} {
+			if err := snapshotFile(path+suffix, snapshot+suffix); err != nil {
+				return false, err
+			}
+		}
+		path = snapshot
+		query = "mode=ro"
 	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	u := url.URL{Scheme: "file", Path: path, RawQuery: query}
+	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
-		return err
+		return false, err
 	}
-	_, err = io.Copy(out, in)
-	return errors.Join(err, out.Close())
+	defer func() { err = errors.Join(err, db.Close()) }()
+	if !expired {
+		var candidate string
+		err = db.QueryRow("SELECT path FROM files LIMIT 1").Scan(&candidate)
+		if errors.Is(err, sql.ErrNoRows) {
+			var known bool
+			if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_root')").Scan(&known); err != nil || !known {
+				return false, err
+			}
+			err = db.QueryRow("SELECT path FROM project_root LIMIT 1").Scan(&candidate)
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+		} else {
+			candidate = filepath.Dir(candidate)
+		}
+		if err != nil {
+			return false, err
+		}
+		if !goneTempRoot(hash, candidate) {
+			return false, nil
+		}
+	}
+	var saved bool
+	err = db.QueryRow(hasSavedSQL).Scan(&saved)
+	return !saved, err
 }
+
+func goneTempRoot(hash, candidate string) bool {
+	temp := filepath.Clean(os.TempDir())
+	if !filepath.IsAbs(temp) || temp == "/" {
+		return false
+	}
+	if !filepath.IsAbs(candidate) || filepath.Clean(candidate) != candidate {
+		return false
+	}
+	for root := candidate; strings.HasPrefix(root, temp+string(filepath.Separator)); root = filepath.Dir(root) {
+		if rootHash(root) == hash {
+			_, err := os.Lstat(root)
+			return errors.Is(err, os.ErrNotExist)
+		}
+	}
+	return false
+}
+
+const hasSavedSQL = `SELECT EXISTS(SELECT 1 FROM recipes)
+  OR EXISTS(SELECT 1 FROM conventions)
+  OR EXISTS(SELECT 1 FROM invariants)
+  OR EXISTS(SELECT 1 FROM equivalences)
+  OR EXISTS(SELECT 1 FROM fixes)
+  OR EXISTS(SELECT 1 FROM concepts)
+  OR EXISTS(SELECT 1 FROM symbol_summaries)`
 
 // Open normally so committed WAL frames are visible, including paid work.
 // On the last close SQLite checkpoints and removes its own sidecars.
@@ -238,13 +293,7 @@ func recoverIndex(path string, checkSaved bool) (saved bool, err error) {
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
 	if checkSaved {
-		err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM recipes)
-  OR EXISTS(SELECT 1 FROM conventions)
-  OR EXISTS(SELECT 1 FROM invariants)
-  OR EXISTS(SELECT 1 FROM equivalences)
-  OR EXISTS(SELECT 1 FROM fixes)
-  OR EXISTS(SELECT 1 FROM concepts)
-  OR EXISTS(SELECT 1 FROM symbol_summaries)`).Scan(&saved)
+		err = db.QueryRow(hasSavedSQL).Scan(&saved)
 		if err != nil || saved {
 			return saved, err
 		}

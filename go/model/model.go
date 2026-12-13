@@ -142,6 +142,10 @@ func Load(root string) (*CodebaseModel, error) {
 		return nil, err
 	}
 
+	if err := s.RecordRoot(absRoot); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("recording project root: %w", err)
+	}
 	classifier, err := scope.New(absRoot)
 	if err != nil {
 		s.Close()
@@ -152,9 +156,7 @@ func Load(root string) (*CodebaseModel, error) {
 		s.Close()
 		return nil, err
 	}
-	if err := s.RecomputeImportance(); err != nil {
-		log.Printf("sawmill: initial ranking failed for %s, continuing without ranks: %v", absRoot, err)
-	}
+	s.ScheduleImportance()
 
 	// Optional semantic-search tier. Configured via SAWMILL_EMBED_MODEL env;
 	// nil if unset — the store and graph tiers carry on regardless.

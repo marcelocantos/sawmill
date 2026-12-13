@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // testHandler creates a Handler and parses a temp directory containing
@@ -644,7 +645,17 @@ func main() { a(); b(); c() }
 `,
 	})
 
-	text, isErr, err := h.handleCentralSymbols(map[string]any{"limit": 5})
+	deadline := time.Now().Add(5 * time.Second)
+	var text string
+	var isErr bool
+	var err error
+	for {
+		text, isErr, err = h.handleCentralSymbols(map[string]any{"limit": 5})
+		if err != nil || isErr || strings.Contains(text, "helper") || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	if err != nil || isErr {
 		t.Fatalf("central_symbols: err=%v isErr=%v text=%s", err, isErr, text)
 	}

@@ -93,7 +93,9 @@ func TestPruneOrphanWAL(t *testing.T) {
 		}
 		for _, suffix := range []string{"", "-wal", "-shm"} {
 			dst := StorePath(root) + suffix
-			check(copyForPreview(src+suffix, dst))
+			data, err := os.ReadFile(src + suffix)
+			check(err)
+			check(os.WriteFile(dst, data, 0600))
 			check(os.Chtimes(dst, stale, stale))
 		}
 		check(db.Close())
@@ -118,5 +120,58 @@ func TestPruneOrphanWAL(t *testing.T) {
 	defer db.Close()
 	if row, ok := db.SummaryByID(1, "p"); !ok || row.Summary != "Keep" {
 		t.Fatalf("paid summary lost: %v", row)
+	}
+}
+
+func TestPruneMissingTempRoots(t *testing.T) {
+	home := t.TempDir()
+	old := userHomeDir
+	userHomeDir = func() (string, error) { return home, nil }
+	defer func() { userHomeDir = old }()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, kind := range []string{"missing", "empty", "present", "saved", "mismatch", "held"} {
+		root := t.TempDir()
+		dir := StoreDir(root)
+		lease, err := HoldStore(dir)
+		check(err)
+		db, err := store.Open(StorePath(root))
+		check(err)
+		switch kind {
+		case "empty":
+			check(db.RecordRoot(root))
+		case "mismatch":
+			check(db.UpsertFile(filepath.Join(root+"-other", "file.go"), "go", time.Now(), "", nil, "owned"))
+		default:
+			check(db.UpsertFile(filepath.Join(root, "sub", "file.go"), "go", time.Now(), "", nil, "owned"))
+		}
+		if kind == "saved" {
+			check(db.SaveConcept("example", "", nil))
+		}
+		check(db.Close())
+		if kind == "held" {
+			defer lease.Close()
+		} else {
+			check(lease.Close())
+		}
+		if kind != "present" {
+			check(os.Remove(root))
+		}
+		check(PruneStores(true))
+		_, err = os.Stat(StorePath(root))
+		check(err)
+		check(PruneStores(false))
+		_, err = os.Stat(dir)
+		if kind == "missing" || kind == "empty" {
+			if !os.IsNotExist(err) {
+				t.Fatalf("%s still present: %v", kind, err)
+			}
+		} else {
+			check(err)
+		}
 	}
 }

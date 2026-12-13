@@ -177,3 +177,27 @@ func TestRankFailureAndConnectionReplacement(t *testing.T) {
 		t.Fatalf("lost previous rank: %v %v", hits, err)
 	}
 }
+
+// No quiet window occurs before the deadline. A debounce without a cap
+// would still have no published snapshot at the end of the edit stream.
+func TestContinuousEditsPublishRanks(t *testing.T) {
+	s := openTestStore(t)
+	const interval = time.Second
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	start := time.Now()
+	for i := 0; i <= 32; i++ {
+		if i > 0 {
+			<-ticker.C
+		}
+		if err := s.IndexFile("a.go", "go", time.Now(), "", nil, "owned", []SymbolRecord{{Name: "Edited", FilePath: "a.go", Kind: "function"}}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if i < 29 && s.ranks.current.Load() != nil {
+			t.Fatal("unexpected quiet window during continuous edits")
+		}
+	}
+	if ranks := s.ranks.current.Load(); ranks == nil || len(*ranks) != 1 {
+		t.Fatalf("no snapshot during %s of continuous edits", time.Since(start))
+	}
+}

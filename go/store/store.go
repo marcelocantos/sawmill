@@ -160,6 +160,8 @@ func (s *Store) init() error {
 	_, err := s.db.Exec(`
 		PRAGMA journal_mode=WAL;
 
+		CREATE TABLE IF NOT EXISTS project_root (path TEXT PRIMARY KEY);
+
 		CREATE TABLE IF NOT EXISTS files (
 			path TEXT PRIMARY KEY,
 			language TEXT NOT NULL,
@@ -400,6 +402,13 @@ func (s *Store) columns(table string) (map[string]bool, error) {
 		cols[name] = true
 	}
 	return cols, rows.Err()
+}
+
+// RecordRoot preserves the identity of empty projects for cache expiry.
+// Older stores can only recover it from a tracked file.
+func (s *Store) RecordRoot(path string) error {
+	_, err := s.db.Exec("INSERT OR IGNORE INTO project_root(path) VALUES (?)", path)
+	return err
 }
 
 // --- Files ---
