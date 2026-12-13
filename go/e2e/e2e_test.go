@@ -190,3 +190,35 @@ func TestE2ETransformApply(t *testing.T) {
 		t.Errorf("world should remain, got:\n%s", content)
 	}
 }
+
+// A disk edit must invalidate even a warmed rank cache through the watcher.
+func TestWatcherRefreshesCentralSymbols(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	p := filepath.Join(root, "lib.go")
+	write := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte("package example\nfunc "+name+"(){}\nfunc Caller(){"+name+"()}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("OldTarget")
+	c := dialClient(t, startServer(t))
+	callTool(t, c, "parse", map[string]any{"path": root})
+	top := func() string { return callTool(t, c, "central_symbols", map[string]any{"limit": 1}) }
+	if got := top(); !strings.Contains(got, "OldTarget") {
+		t.Fatal(got)
+	}
+	write("NewTarget")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := top()
+		if strings.Contains(got, "NewTarget") && !strings.Contains(got, "OldTarget") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stale ranks: %s", got)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}

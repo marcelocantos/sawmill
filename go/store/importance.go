@@ -30,13 +30,22 @@ var edgeKindWeights = map[string]float64{
 	"import_use": 0.2,
 }
 
-// RecomputeImportance runs a weighted PageRank pass over symbol_refs and
-// writes the result back into symbols.importance. Safe to call on an empty
-// store; it just leaves every importance at zero.
-//
+// RecomputeImportance refreshes the connection's in-memory PageRank cache.
+// The old symbols.importance column remains for schema compatibility.
 // Complexity: O(iterations × |resolved edges| + |symbols|). On the sawmill
 // repo (~5k symbols, ~20k edges) it completes in well under a second.
 func (s *Store) RecomputeImportance() error {
+	s.graphMu.Lock()
+	defer s.graphMu.Unlock()
+	s.ranksReady = false
+	return s.ensureRanks()
+}
+
+// Call with graphMu held. All edits since the last ranked read share one pass.
+func (s *Store) ensureRanks() error {
+	if s.ranksReady {
+		return nil
+	}
 	// Step 1: load all resolved edges (both src and dst resolved to symbol ids).
 	// Unresolved edges are excluded — they have no meaningful PageRank
 	// contribution because the destination doesn't exist as a known symbol.
@@ -75,6 +84,9 @@ func (s *Store) RecomputeImportance() error {
 		nodes[dst] = true
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("reading edges: %w", err)
+	}
 
 	// Step 2: include all symbols as nodes (even ones with no edges) so the
 	// distribution sums to 1 and dangling nodes are handled correctly.
@@ -91,9 +103,13 @@ func (s *Store) RecomputeImportance() error {
 		nodes[id] = true
 	}
 	allRows.Close()
-
+	if err := allRows.Err(); err != nil {
+		return fmt.Errorf("reading symbols: %w", err)
+	}
 	if len(nodes) == 0 {
-		return nil
+		_, err := s.db.Exec("DELETE FROM ranks")
+		s.ranksReady = err == nil
+		return err
 	}
 
 	// Step 3: run PageRank.
@@ -151,13 +167,10 @@ func (s *Store) RecomputeImportance() error {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	// Zero out everything first — symbols absent from `rank` (none here, but
-	// defensive against schema changes) should reset to 0.
-	if _, err := tx.Exec("UPDATE symbols SET importance = 0"); err != nil {
-		return fmt.Errorf("zeroing importance: %w", err)
+	if _, err := tx.Exec("DELETE FROM ranks"); err != nil {
+		return fmt.Errorf("clearing ranks: %w", err)
 	}
-
-	stmt, err := tx.Prepare("UPDATE symbols SET importance = ? WHERE id = ?")
+	stmt, err := tx.Prepare("INSERT INTO ranks(score,id) VALUES (?,?)")
 	if err != nil {
 		return fmt.Errorf("preparing importance update: %w", err)
 	}
@@ -167,7 +180,11 @@ func (s *Store) RecomputeImportance() error {
 			return fmt.Errorf("updating importance for %d: %w", v, err)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.ranksReady = true
+	return nil
 }
 
 // CentralSymbol is one row from CentralSymbols — a symbol record plus its
@@ -183,10 +200,15 @@ func (s *Store) CentralSymbols(pathGlob, kind string, limit int) ([]CentralSymbo
 	if limit <= 0 {
 		limit = 50
 	}
+	s.graphMu.Lock()
+	defer s.graphMu.Unlock()
+	if err := s.ensureRanks(); err != nil {
+		return nil, err
+	}
 	q := `SELECT name, kind, file_path, start_line, start_col, end_line, end_col,
-	             start_byte, end_byte, importance
-	      FROM symbols
-	      WHERE importance > 0`
+	             start_byte, end_byte, r.score
+	      FROM symbols s JOIN ranks r ON r.id=s.id
+	      WHERE r.score > 0`
 	args := []any{}
 	if kind != "" {
 		q += " AND kind = ?"
@@ -196,7 +218,7 @@ func (s *Store) CentralSymbols(pathGlob, kind string, limit int) ([]CentralSymbo
 		q += " AND file_path GLOB ?"
 		args = append(args, pathGlob)
 	}
-	q += " ORDER BY importance DESC LIMIT ?"
+	q += " ORDER BY r.score DESC LIMIT ?"
 	args = append(args, limit)
 
 	rows, err := s.db.Query(q, args...)

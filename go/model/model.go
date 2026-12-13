@@ -90,7 +90,8 @@ type CodebaseModel struct {
 	// done signals the manager goroutine to exit.
 	done chan struct{}
 	// stopped is closed when the manager goroutine exits.
-	stopped chan struct{}
+	stopped    chan struct{}
+	storeLease *os.File
 	// closeOnce runs shutdown once. A second Close returns closeErr.
 	closeOnce sync.Once
 	closeErr  error
@@ -126,10 +127,15 @@ func Load(root string) (*CodebaseModel, error) {
 		return nil, err
 	}
 
-	storeDir := paths.StoreDir(absRoot)
-	if err := os.MkdirAll(storeDir, 0o755); err != nil {
-		return nil, fmt.Errorf("creating %s: %w", storeDir, err)
+	lease, err := paths.HoldStore(paths.StoreDir(absRoot))
+	if err != nil {
+		return nil, fmt.Errorf("holding store: %w", err)
 	}
+	defer func() {
+		if lease != nil {
+			lease.Close()
+		}
+	}()
 
 	s, err := store.Open(paths.StorePath(absRoot))
 	if err != nil {
@@ -189,6 +195,7 @@ func Load(root string) (*CodebaseModel, error) {
 
 	m := &CodebaseModel{
 		Root:        absRoot,
+		storeLease:  lease,
 		Store:       s,
 		LSP:         lspclient.NewPool(),
 		Cache:       forest.NewTreeCache(forest.DefaultCacheSize),
@@ -218,6 +225,7 @@ func Load(root string) (*CodebaseModel, error) {
 		m.runSummariserBackground(summCfg)
 	}
 
+	lease = nil // Ownership passed to the model.
 	go m.runManager()
 	return m, nil
 }
@@ -319,6 +327,9 @@ func (m *CodebaseModel) Close() error {
 			_ = m.GitIndex.Close()
 		}
 		m.closeErr = m.Store.Close()
+		if m.storeLease != nil {
+			m.closeErr = errors.Join(m.closeErr, m.storeLease.Close())
+		}
 	})
 	return m.closeErr
 }
@@ -668,8 +679,10 @@ func (m *CodebaseModel) parseAndIndexFile(path string) {
 	records := symbolsToRecords(symbols, path, source)
 	edges := index.ExtractEdgesFromParts(source, tree, adapter, mode)
 
-	_ = m.Store.IndexFile(path, ext, mtime, contentHash, stored, fileScope.String(), records, edgesToRecords(edges))
-	_ = m.Store.RecomputeImportance()
+	if err := m.Store.IndexFile(path, ext, mtime, contentHash, stored, fileScope.String(), records, edgesToRecords(edges)); err != nil {
+		log.Printf("sawmill: indexing %s: %v", path, err)
+		return
+	}
 	if m.Embedder != nil {
 		if _, err := embedFiltered(context.Background(), m.Store, m.Embedder, path); err != nil {
 			log.Printf("sawmill: re-embedding %s: %v", path, err)

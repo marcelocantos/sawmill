@@ -15,7 +15,9 @@ package main
 import (
 	"flag"
 	"fmt"
+	"log"
 	"os"
+	"time"
 
 	"github.com/marcelocantos/sawmill/daemon"
 	"github.com/marcelocantos/sawmill/mcp"
@@ -30,6 +32,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Usage: sawmill <command> [options]\n\n")
 		fmt.Fprintf(os.Stderr, "Commands:\n")
 		fmt.Fprintf(os.Stderr, "  serve          Start the HTTP MCP server\n")
+		fmt.Fprintln(os.Stderr, "  prune          Remove unused stores (--dry-run to preview)")
 		fmt.Fprintf(os.Stderr, "  merge          AST-aware three-way merge (git mergetool driver)\n")
 		fmt.Fprintf(os.Stderr, "  merge-driver   Git low-level merge driver (%%O %%A %%B %%P)\n")
 		fmt.Fprintf(os.Stderr, "  version        Print version and exit\n")
@@ -44,6 +47,17 @@ func main() {
 	args := os.Args[2:]
 
 	switch cmd {
+	case "prune":
+		fs := flag.NewFlagSet("prune", flag.ExitOnError)
+		dry := fs.Bool("dry-run", false, "log candidates without deleting")
+		fs.Parse(args)
+		if fs.NArg() != 0 {
+			fs.Usage()
+			os.Exit(exitError)
+		}
+		if err := paths.PruneStores(*dry); err != nil {
+			log.Fatal(err)
+		}
 	case "serve":
 		runServe(args)
 	case "merge":
@@ -73,6 +87,17 @@ func runServe(args []string) {
 
 	daemon.StartDebugServer(*debugAddr)
 
+	go func() {
+		const interval = 24 * time.Hour
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			if err := paths.PruneStores(false); err != nil {
+				log.Printf("sawmill: pruning: %v", err)
+			}
+			<-ticker.C
+		}
+	}()
 	srv := daemon.New(version)
 	if err := srv.Start(*addr); err != nil {
 		fmt.Fprintf(os.Stderr, "serve error: %v\n", err)
@@ -105,6 +130,7 @@ USAGE
                             Exits 0 on clean merge, 1 if residual conflicts, 2
                             on hard error.
 
+  sawmill prune [--dry-run] Remove closed derived stores unused for 30 days (macOS/Linux).
   sawmill version           Print version and exit.
 
 GIT INTEGRATION

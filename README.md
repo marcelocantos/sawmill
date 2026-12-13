@@ -335,3 +335,20 @@ rationale.
 
 [Apache 2.0](LICENSE). Binary distributions bundle permissively-licensed
 third-party components — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### Store maintenance
+
+On macOS and Linux, `sawmill serve` checks for unused stores at startup
+and every 24 hours. Run `sawmill prune --dry-run` to preview the same
+candidates or `sawmill prune` to remove them. Each removal is logged.
+
+Only closed indexes under ~/.sawmill/stores whose directory and databases
+have been idle for 30 days qualify. Opening a project refreshes its age.
+Active stores, SQLite sidecars, unexpected files, unreadable stores and
+stores with saved recipes, conventions, invariants, equivalences, fixes or
+concepts are preserved. Backups live separately. Opening an expired project
+rebuilds its indexes, including any derived embeddings and summaries.
+
+Watcher edits commit per file in WAL mode. After a burst of edits the
+first code search or central-symbol query refreshes PageRank in memory.
+That query pays the graph computation cost, and further reads reuse it.
