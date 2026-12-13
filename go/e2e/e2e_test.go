@@ -196,9 +196,10 @@ func TestWatcherRefreshesCentralSymbols(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	root := t.TempDir()
 	p := filepath.Join(root, "lib.go")
+	// Keep both declarations and their IDs stable. Only the edge changes.
 	write := func(name string) {
 		t.Helper()
-		if err := os.WriteFile(p, []byte("package example\nfunc "+name+"(){}\nfunc Caller(){"+name+"()}\n"), 0600); err != nil {
+		if err := os.WriteFile(p, []byte("package example\nfunc OldTarget(){}\nfunc NewTarget(){}\nfunc Caller(){"+name+"()}\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/url"
 	"os"
@@ -130,15 +131,18 @@ func pruneOne(dir string, cutoff time.Time, dry bool) error {
 	if err != nil {
 		return err
 	}
-	var store, git bool
+	var store, git, gitSidecar bool
 	for _, e := range entries {
 		switch e.Name() {
 		case "store.db":
 			store = true
 		case "gitindex.db":
 			git = true
+		case "store.db-wal", "store.db-shm":
+		case "gitindex.db-wal", "gitindex.db-shm":
+			gitSidecar = true
 		default:
-			return nil // Includes live or uncheckpointed WAL files.
+			return nil
 		}
 		st, err := e.Info()
 		if err != nil {
@@ -148,28 +152,48 @@ func pruneOne(dir string, cutoff time.Time, dry bool) error {
 			return nil
 		}
 	}
-	if !store {
+	if !store || (gitSidecar && !git) {
 		return nil
 	}
 	path := filepath.Join(dir, "store.db")
-	// immutable avoids creating WAL/SHM sidecars or changing the age on inspection.
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&immutable=1"}
-	db, err := sql.Open("sqlite", u.String())
+	// A read-only WAL connection can still write shared memory. Recover
+	// copies for previews so even the original sidecars remain untouched.
+	inspect := dir
+	if dry {
+		tmp, err := os.MkdirTemp("", "sawmill-prune-*")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmp)
+		inspect = tmp
+		for _, e := range entries {
+			name := e.Name()
+			if name == "store.db-shm" || name == "gitindex.db-shm" {
+				continue
+			}
+			if err := copyForPreview(filepath.Join(dir, name), filepath.Join(tmp, name)); err != nil {
+				return err
+			}
+		}
+	}
+	saved, err := recoverIndex(filepath.Join(inspect, "store.db"), true)
+	if err != nil || saved {
+		return err
+	}
+	if git {
+		if busy, err := recoverIndex(filepath.Join(inspect, "gitindex.db"), false); err != nil || busy {
+			return err
+		}
+	}
+	// Another SQLite client may still own the WAL. Never unlink sidecars.
+	remaining, err := os.ReadDir(inspect)
 	if err != nil {
 		return err
 	}
-	var saved bool
-	err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM recipes)
-		OR EXISTS(SELECT 1 FROM conventions)
-		OR EXISTS(SELECT 1 FROM invariants)
-		OR EXISTS(SELECT 1 FROM equivalences)
-		OR EXISTS(SELECT 1 FROM fixes)
-		OR EXISTS(SELECT 1 FROM concepts)`).Scan(&saved)
-	if err = errors.Join(err, db.Close()); err != nil {
-		return err
-	}
-	if saved {
-		return nil
+	for _, e := range remaining {
+		if e.Name() != "store.db" && e.Name() != "gitindex.db" {
+			return nil
+		}
 	}
 	if dry {
 		log.Printf("sawmill: would prune %s", dir)
@@ -188,4 +212,44 @@ func pruneOne(dir string, cutoff time.Time, dry bool) error {
 	}
 	log.Printf("sawmill: pruned %s (unused for %s)", dir, retention)
 	return nil
+}
+
+func copyForPreview(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	return errors.Join(err, out.Close())
+}
+
+// Open normally so committed WAL frames are visible, including paid work.
+// On the last close SQLite checkpoints and removes its own sidecars.
+func recoverIndex(path string, checkSaved bool) (saved bool, err error) {
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	if checkSaved {
+		err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM recipes)
+  OR EXISTS(SELECT 1 FROM conventions)
+  OR EXISTS(SELECT 1 FROM invariants)
+  OR EXISTS(SELECT 1 FROM equivalences)
+  OR EXISTS(SELECT 1 FROM fixes)
+  OR EXISTS(SELECT 1 FROM concepts)
+  OR EXISTS(SELECT 1 FROM symbol_summaries)`).Scan(&saved)
+		if err != nil || saved {
+			return saved, err
+		}
+	}
+	var busy, frames, done int
+	err = db.QueryRow("PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &frames, &done)
+	return busy != 0 || frames != done, err
 }

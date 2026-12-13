@@ -344,11 +344,14 @@ candidates or `sawmill prune` to remove them. Each removal is logged.
 
 Only closed indexes under ~/.sawmill/stores whose directory and databases
 have been idle for 30 days qualify. Opening a project refreshes its age.
-Active stores, SQLite sidecars, unexpected files, unreadable stores and
-stores with saved recipes, conventions, invariants, equivalences, fixes or
-concepts are preserved. Backups live separately. Opening an expired project
-rebuilds its indexes, including any derived embeddings and summaries.
+Active stores, unexpected files, unreadable stores and stores with saved
+recipes, conventions, invariants, equivalences, fixes, concepts or paid
+symbol summaries are preserved. SQLite recovers abandoned write-ahead
+logs under an exclusive directory lock. Any remaining sidecar prevents
+removal. Dry runs recover private copies. Backups live separately.
+Opening an expired project rebuilds its indexes.
 
-Watcher edits commit per file in WAL mode. After a burst of edits the
-first code search or central-symbol query refreshes PageRank in memory.
-That query pays the graph computation cost, and further reads reuse it.
+Watcher edits commit per file in WAL mode. After two quiet seconds the
+daemon refreshes PageRank in the background, at most once every ten
+seconds. Searches use the last complete snapshot or zero rank if none
+is available. A failed refresh is logged and retried after a minute.

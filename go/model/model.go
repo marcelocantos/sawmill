@@ -153,8 +153,7 @@ func Load(root string) (*CodebaseModel, error) {
 		return nil, err
 	}
 	if err := s.RecomputeImportance(); err != nil {
-		s.Close()
-		return nil, fmt.Errorf("computing importance: %w", err)
+		log.Printf("sawmill: initial ranking failed for %s, continuing without ranks: %v", absRoot, err)
 	}
 
 	// Optional semantic-search tier. Configured via SAWMILL_EMBED_MODEL env;
@@ -298,8 +297,7 @@ func LoadEphemeral(root string) (*CodebaseModel, error) {
 	// One PageRank pass after batch indexing rather than per-file — same result,
 	// orders of magnitude less work on a fresh load.
 	if err := s.RecomputeImportance(); err != nil {
-		s.Close()
-		return nil, fmt.Errorf("computing importance: %w", err)
+		log.Printf("sawmill: initial ranking failed for %s, continuing without ranks: %v", absRoot, err)
 	}
 
 	return &CodebaseModel{Root: absRoot, Store: s, LSP: lspclient.NewPool(), Cache: forest.NewTreeCache(forest.DefaultCacheSize), Scope: classifier, forest: f}, nil

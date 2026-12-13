@@ -6,12 +6,14 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	_ "modernc.org/sqlite" // SQLite driver registration.
@@ -95,10 +97,8 @@ type Convention struct {
 
 // Store is a SQLite-backed persistence layer for codebase metadata.
 type Store struct {
-	db *sql.DB
-	// Keep a ranked read and its snapshot together across graph mutations.
-	graphMu    sync.Mutex
-	ranksReady bool
+	db    *sql.DB
+	ranks rankCache
 	// abortAfterFile is a test seam. IndexFile calls it after the file row
 	// is written and before symbols. A non-nil error rolls that transaction
 	// back. Production leaves it nil.
@@ -112,9 +112,17 @@ type sqlExec interface {
 	Prepare(query string) (*sql.Stmt, error)
 }
 
+// Apply connection-local settings on every new or replacement connection.
+const storePragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-16000)&_pragma=mmap_size(268435456)"
+
 // Open opens or creates the store at the given path.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: storePragmas}
+	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, fmt.Errorf("opening store at %s: %w", path, err)
 	}
@@ -128,10 +136,11 @@ func Open(path string) (*Store, error) {
 
 // OpenInMemory opens an in-memory store (for testing).
 func OpenInMemory() (*Store, error) {
-	db, err := sql.Open("sqlite", ":memory:")
+	db, err := sql.Open("sqlite", ":memory:?"+storePragmas)
 	if err != nil {
 		return nil, fmt.Errorf("opening in-memory store: %w", err)
 	}
+	db.SetMaxOpenConns(1) // Each :memory: connection has a separate database.
 	s := &Store{db: db}
 	if err := s.init(); err != nil {
 		db.Close()
@@ -142,19 +151,14 @@ func OpenInMemory() (*Store, error) {
 
 // Close closes the underlying database connection.
 func (s *Store) Close() error {
+	s.ranks.stop()
+	<-s.ranks.done
 	return s.db.Close()
 }
 
 func (s *Store) init() error {
-	// TEMP tables and foreign_keys are connection-local.
-	s.db.SetMaxOpenConns(1)
 	_, err := s.db.Exec(`
 		PRAGMA journal_mode=WAL;
-		PRAGMA temp_store=MEMORY;
-		CREATE TEMP TABLE ranks (id INTEGER PRIMARY KEY, score REAL NOT NULL);
-		PRAGMA foreign_keys=ON;
-		PRAGMA cache_size=-16000;
-		PRAGMA mmap_size=268435456;
 
 		CREATE TABLE IF NOT EXISTS files (
 			path TEXT PRIMARY KEY,
@@ -358,6 +362,10 @@ func (s *Store) init() error {
 	if err != nil {
 		return fmt.Errorf("initialising store schema: %w", err)
 	}
+	s.ranks.ctx, s.ranks.stop = context.WithCancel(context.Background())
+	s.ranks.changed = make(chan struct{}, 1)
+	s.ranks.done = make(chan struct{})
+	go s.rankLoop()
 	return nil
 }
 
@@ -455,9 +463,7 @@ func (s *Store) TestingAbortAfterFile(fn func() error) {
 // IndexFile writes the file row, its symbols, the FTS rows, and its refs in
 // one transaction. A crash before commit leaves none of them.
 func (s *Store) IndexFile(path, language string, mtime time.Time, contentHash string, source []byte, scope string, symbols []SymbolRecord, edges []EdgeRecord) error {
-	s.graphMu.Lock()
-	defer s.graphMu.Unlock()
-	s.ranksReady = false
+	defer s.graphChanged()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("beginning file index: %w", err)
@@ -563,9 +569,7 @@ func (s *Store) FileCount() (int, error) {
 
 // RemoveFile removes a file and its symbols (via ON DELETE CASCADE).
 func (s *Store) RemoveFile(path string) error {
-	s.graphMu.Lock()
-	defer s.graphMu.Unlock()
-	s.ranksReady = false
+	defer s.graphChanged()
 	_, err := s.db.Exec("DELETE FROM files WHERE path = ?", path)
 	if err != nil {
 		return fmt.Errorf("removing file %s: %w", path, err)
@@ -624,9 +628,7 @@ func (s *Store) TrackedFilesWithMeta() ([]TrackedFileRecord, error) {
 // index in sync. The FTS rowid is aligned with symbols.id so search results
 // can be joined back to symbol rows cheaply.
 func (s *Store) UpdateSymbols(filePath string, symbols []SymbolRecord) error {
-	s.graphMu.Lock()
-	defer s.graphMu.Unlock()
-	s.ranksReady = false
+	defer s.graphChanged()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("beginning transaction: %w", err)
@@ -702,9 +704,7 @@ func writeSymbols(ex sqlExec, filePath string, symbols []SymbolRecord) error {
 // function and method symbols; edges originating outside any function (e.g.
 // top-level imports) carry a NULL src_symbol_id.
 func (s *Store) UpdateRefs(filePath string, edges []EdgeRecord) error {
-	s.graphMu.Lock()
-	defer s.graphMu.Unlock()
-	s.ranksReady = false
+	defer s.graphChanged()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("beginning ref transaction: %w", err)
@@ -870,11 +870,8 @@ func (s *Store) SearchCode(query, kind, pathGlob string, limit int) ([]SearchHit
 	if limit <= 0 {
 		limit = 50
 	}
-	s.graphMu.Lock()
-	defer s.graphMu.Unlock()
-	if err := s.ensureRanks(); err != nil {
-		return nil, err
-	}
+	key := s.pinRanks()
+	defer rankQueries.Delete(key)
 	q := strings.Builder{}
 	// Combined ranking: BM25 (lower is better) minus a small importance
 	// premium (higher is better), so PageRank only matters as a tie-breaker
@@ -885,12 +882,11 @@ func (s *Store) SearchCode(query, kind, pathGlob string, limit int) ([]SearchHit
 		       s.start_line, s.start_col, s.end_line, s.end_col,
 		       s.start_byte, s.end_byte,
 		       fts.signature, fts.doc,
-		       bm25(symbols_fts) - ? * COALESCE(r.score, 0) AS rank
+		       bm25(symbols_fts) - ? * sawmill_rank(?, s.id) AS rank
 		  FROM symbols_fts fts
 		  JOIN symbols s ON s.id = fts.rowid
-		  LEFT JOIN ranks r ON r.id = s.id
 		 WHERE symbols_fts MATCH ?`)
-	args := []any{importanceWeight, expandFTSQuery(query)}
+	args := []any{importanceWeight, key, expandFTSQuery(query)}
 	if kind != "" {
 		q.WriteString(" AND s.kind = ?")
 		args = append(args, kind)
@@ -1015,8 +1011,11 @@ func (s *Store) FindSymbols(name string, kind string) ([]SymbolRecord, error) {
 		}
 	} else {
 		if kind != "" {
+			// Without statistics SQLite chooses the low-selectivity kind index
+			// and reads every function for a single exact-name lookup.
 			sqlStr = `SELECT name, kind, file_path, start_line, start_col, end_line, end_col,
-					  start_byte, end_byte FROM symbols WHERE name = ? AND kind = ?`
+                      start_byte, end_byte FROM symbols INDEXED BY idx_symbols_name
+                      WHERE name = ? AND kind = ?`
 			args = []any{queryName, kind}
 		} else {
 			sqlStr = `SELECT name, kind, file_path, start_line, start_col, end_line, end_col,
