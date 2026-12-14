@@ -191,7 +191,7 @@ and failures with `index_status`. Summaries also feed `semantic_search`
 | `add_parameter` | Add a parameter to a function | `function`, `param_name`, `param_type`, `position` |
 | `remove_parameter` | Remove a parameter from a function | `function`, `param_name` |
 | `rename_file` | Rename a file and update all imports | `from`, `to` |
-| `add_field` | Add a field to a struct/class, propagate to constructors | `type_name`, `field_name`, `field_type`, `default_value` |
+| `add_field` | Adds a field and updates factories, literals, and factory call sites where the adapter supports it. Go: keyed initializer syntax; appending to literals with existing elements can produce invalid mixed positional/keyed composites. Python and SQL: best-effort; verify before apply. Bash: unsupported (`languages` card). | `type_name`, `field_name`, `field_type`, `default_value` |
 | `clone_and_adapt` | Copy a symbol with string substitutions | `source`, `substitutions`, `target_file` |
 | `migrate_type` | Rewrite all usage sites of a type | `type_name`, `rules` |
 | `promote_constant` | Replace every occurrence of a literal with a named constant; declares it in idiomatic per-language form | `literal`, `name`, `path`, `format` |

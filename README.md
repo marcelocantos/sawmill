@@ -201,7 +201,7 @@ changes (it refuses changes that would not parse), `undo` to revert.
 | `transform` / `transform_batch` | Match/act with declarative or JS actions |
 | `codegen` | JavaScript program against the whole codebase |
 | `add_parameter` / `remove_parameter` | Modify function signatures across call sites |
-| `add_field` | Add a field to a struct/class and propagate to constructors |
+| `add_field` | Adds a field and updates factories, literals, and factory call sites where the adapter supports it. Go: keyed initializer syntax; appending to literals with existing elements can produce invalid mixed positional/keyed composites. Python and SQL: best-effort; verify before apply. Bash: unsupported (`languages` card). |
 | `clone_and_adapt` | Copy a symbol with string substitutions to a new location |
 | `migrate_type` | Rewrite construction patterns, field access, and type names |
 | `migrate_pattern` | One-shot pattern rewrite with explicit add/drop import semantics |
