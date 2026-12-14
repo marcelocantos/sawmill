@@ -337,9 +337,9 @@ func rawDefinitions() []mcpgo.Tool {
 	return []mcpgo.Tool{
 		// parse
 		mcpgo.NewTool("parse",
-			mcpgo.WithDescription("Parse a source tree. The first call in an MCP session must specify path; subsequent calls re-use the loaded model. Returns a summary of the parsed codebase."),
+			mcpgo.WithDescription("Optional session bind: parse a source tree when you want an explicit load. Pass root on any other tool, or an absolute path, and parse is never required. Subsequent parse calls re-use the loaded model. Returns a summary of the parsed codebase."),
 			mcpgo.WithString("path",
-				mcpgo.Description("Root directory or single file to parse (required on first call in a session)"),
+				mcpgo.Description("Root directory or single file to parse (required when calling parse without root= and without an already-bound session)"),
 			),
 		),
 

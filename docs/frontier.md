@@ -3,7 +3,7 @@
 > Snapshot of April 2026. Current architecture is CLAUDE.md. Current targets are bullseye.yaml. Multi-root tools and `get_agent_prompt` have since shipped, and `ctx.typeOf` exists.
 
 **Date:** April 2026
-**Status:** Frontiers A, B, C complete. E and D are next.
+**Status:** Frontiers A, B, C, and E complete. D is next.
 
 ## Completed
 
@@ -12,6 +12,7 @@
 | **A. Rich ctx API** | `.fields()`, `.methods()`, `.addField()`, `.addMethod()`, `ctx.addImport()`, doc comment support |
 | **B. Teach by example** | `teach_by_example` tool with case-aware template extraction and multi-file patterns |
 | **C. Convention invariants** | `teach_convention` and `check_conventions`. `apply` does not run them |
+| **E. LSP on `ctx`** | `ctx.typeOf`, `ctx.definition`, `ctx.lspReferences`, `ctx.diagnostics` when `ctx.hasLsp`; `ctx.implementors` still absent |
 
 ## Active Frontier
 
@@ -28,22 +29,6 @@ Beyond "does it parse?" — detect problems before writing to disk:
 
 Uses the symbol index and Tree-sitter queries, not LSP. Fast and
 available even when no LSP server is running.
-
-### E. LSP on `ctx`
-
-Bridge LSP tools into the codegen runtime so JS programs can make
-decisions based on semantic information:
-
-```javascript
-var typ = ctx.typeOf(someNode);           // → "Vec<String>"
-var impls = ctx.implementors("Handler");  // → [node, node, ...]
-var def = ctx.definition(someNode);       // → node in another file
-var diags = ctx.diagnostics("file.rs");   // → [{line, message}, ...]
-```
-
-Requires plumbing the LspManager into the QuickJS runtime. The
-tricky part is synchronous IPC from JS — needs careful timeout
-handling.
 
 ## Deferred (Future Work)
 

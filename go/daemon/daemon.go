@@ -4,7 +4,8 @@
 // Package daemon implements the sawmill HTTP MCP server. A single long-running
 // process listens on an HTTP address and serves the streamable HTTP MCP
 // transport. Each MCP session gets its own *mcp.Handler with per-session
-// pending changes/backups; project roots passed to parse are resolved through
+// pending changes/backups; project roots named on any tool call (or via
+// parse) are resolved through
 // a shared modelpool.Pool so multiple sessions targeting the same root share
 // one CodebaseModel.
 package daemon

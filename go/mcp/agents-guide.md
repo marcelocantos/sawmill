@@ -36,7 +36,7 @@ brew install marcelocantos/tap/sawmill
 brew services start sawmill
 ```
 
-This launches `sawmill serve --addr 127.0.0.1:8765`, an HTTP MCP server
+This runs `sawmill serve` (default listen address `127.0.0.1:8765`), an HTTP MCP server
 on port 8765 that manages parsed codebases and persists state across
 sessions. The server starts automatically on login.
 
@@ -93,9 +93,9 @@ claude mcp add --scope user sawmill -- mcpbridge http://127.0.0.1:8765/mcp
 **Step 5 — Restart the agent session.** MCP servers are loaded at
 session start — sawmill won't be available until the next session.
 
-**Verification:** After restarting, call the `get_agent_prompt` tool to
-confirm end-to-end integration. If it returns this guide, installation
-is complete.
+**Verification:** Confirm the server lists tools over MCP initialize
+instructions, or call `get_agent_prompt` when the server runs with
+`--all-tools`.
 
 ## Recommended Workflow
 
@@ -526,10 +526,10 @@ for v in violations:
 
 ## Tips and Gotchas
 
-- **Always `parse` first.** Almost every tool requires the codebase
-  model to be loaded. Call `parse` once at the start of a session.
-  Exceptions that are **stateless** (no `parse`): `merge_three_way`,
-  `behavioural_equiv`, and `languages`.
+- **No setup call.** Pass `root=` or an absolute path on any tool; the
+  session auto-binds and refreshes from disk. `parse` is optional.
+  Stateless tools that do not need a project model include
+  `merge_three_way`, `behavioural_equiv`, and `languages`.
 
 - **Scope-aware `rename` (Go/Python).** Without `offset` or `line`+
   `column`, rename targets module/package-level bindings of `from`

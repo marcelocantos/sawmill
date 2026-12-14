@@ -78,6 +78,9 @@ formatting, comments, whitespace, and language-specific constructs
 
 ## 3. High-Level Architecture
 
+> **Implemented stack (2026-12):** Go + SQLite + LRU tree cache — see `CLAUDE.md`.
+> The Rust Tree-sitter design in this section is a historical snapshot.
+
 ```
 AI Agent ──MCP──▶ Sawmill Server
                     │

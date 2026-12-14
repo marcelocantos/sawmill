@@ -7,7 +7,10 @@
 // Usage:
 //
 //	sawmill serve [--addr HOST:PORT]   start the HTTP MCP server
+//	sawmill prune [--dry-run]          remove unused stores
+//	sawmill merge / merge-driver       AST-aware git merge helpers
 //	sawmill version                    print version and exit
+//	sawmill --help-agent               print client integration + agents guide
 //
 // MCP clients connect via the streamable HTTP transport at /mcp.
 package main
@@ -159,9 +162,11 @@ CLIENT INTEGRATION
   (Claude Code, etc.) connect through a transparent gateway such as mcpbridge,
   which translates stdio → HTTP without altering the protocol.
 
-  Each MCP session must call parse(path=...) once to bind the session to a
-  project root. Subsequent tool calls re-use the loaded model. The server
-  amortises parsing across sessions targeting the same root.
+  Each MCP session binds to a project on the first tool call that names
+  one: root=, an absolute path argument, the client's workspace roots,
+  or an explicit parse(path=...). Subsequent calls refresh changed files
+  from disk. The server amortises parsing across sessions targeting the
+  same root.
 
 AGENT GUIDE
   The full agent guide follows (also served via the get_agent_prompt tool).

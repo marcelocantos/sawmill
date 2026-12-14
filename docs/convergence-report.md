@@ -26,6 +26,9 @@
 
 ## Gap report
 
+> **Historical (SHA 3feb133, April 2026):** gaps below reflect that snapshot.
+> Superseded by the current tool list in [tool-surface.md](tool-surface.md).
+
 ### 🎯T17 Dependency impact analysis  [weight 3.3]
 Gap: **not started**
 Design exists in docs/agent-usage-archaeology.md. No code written -- `dependency_usage` tool not registered in mcp/server.go. Unblocked: T13 achieved. Heuristic mode (qualified-access matching) can be implemented first, LSP precision layered on.

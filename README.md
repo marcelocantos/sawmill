@@ -79,9 +79,9 @@ go build -o sawmill ./cmd/sawmill
 brew services start sawmill
 ```
 
-This launches `sawmill serve --addr 127.0.0.1:8765`, the HTTP MCP
-server. It starts automatically on login and persists parsed state
-across sessions.
+This runs `sawmill serve` (default listen address `127.0.0.1:8765`), the
+HTTP MCP server. It starts automatically on login and persists parsed
+state across sessions.
 
 On the development host, run `launchd/install.sh` from a Sawmill checkout
 after installing the formula. The installer stops the Homebrew service,
@@ -134,8 +134,8 @@ claude mcp add --scope user sawmill -- mcpbridge http://127.0.0.1:8765/mcp
 
 ### 4. Verify
 
-In a new session, call the `get_agent_prompt` tool. If it returns the
-agents guide, installation is complete.
+Confirm the server lists tools over MCP initialize instructions, or call
+`get_agent_prompt` when the server runs with `--all-tools`.
 
 ## Architecture
 
@@ -143,10 +143,10 @@ agents guide, installation is complete.
 AI Agent ──HTTP──▶ sawmill serve (HTTP MCP server, port 8765)
                        │
                        ├─ CodebaseModel (per project)
-                       │    ├─ Forest (Tree-sitter CSTs)
+                       │    ├─ On-demand Tree-sitter parses (LRU cache, default 100 files)
                        │    ├─ Store (SQLite)
+                       │    ├─ GitIndex (lazy commit snapshots)
                        │    └─ Watcher (fsnotify)
-                       ├─ GitIndex (lazy AST snapshots per commit)
                        └─ MCP Server (13 core tools, 68 with --all-tools)
 ```
 
@@ -158,7 +158,8 @@ AI Agent ──HTTP──▶ sawmill serve (HTTP MCP server, port 8765)
   changes/backups; sessions targeting the same project root share a
   model via the internal model pool. Source and symbols stay in SQLite.
   Trees are parsed on demand and kept in a bounded LRU, not resident
-  for every file.
+  for every file. A full `ForestSnapshot` is built transiently for
+  `codegen`-class tools.
 - Stdio-only MCP clients connect through a transparent gateway such as
   [mcpbridge](https://github.com/marcelocantos/mcpbridge).
 
@@ -173,7 +174,8 @@ core set an agent editing code reaches for — `find_references`, `rename`,
 [docs/tool-surface.md](docs/tool-surface.md)). No tool needs a prior
 `parse`: pass `root` or any absolute path. Go references, renames and
 signature changes are answered by gopls. Every transform returns a
-summary preview (`diff="full"` for every hunk); call `apply` to write
+diff preview (default `diff="summary"`; pass `diff="full"` for every
+hunk); call `apply` to write
 changes (it refuses changes that would not parse), `undo` to revert.
 
 **Discovery & navigation**
