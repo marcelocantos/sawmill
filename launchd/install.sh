@@ -48,11 +48,12 @@ for brew_label in sh.brew.sawmill homebrew.mxcl.sawmill; do
 done
 
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-# bootstrap can briefly fail while the old instance is still being torn down.
+# bootstrap fails while the old instance is still being torn down, which can
+# outlast its ten-second ExitTimeOut; giving up leaves the service unloaded.
 n=0
 until launchctl bootstrap "$DOMAIN" "$DEST" 2>/dev/null; do
   n=$((n + 1))
-  if [ "$n" -ge 10 ]; then
+  if [ "$n" -ge 30 ]; then
     launchctl bootstrap "$DOMAIN" "$DEST"
   fi
   sleep 1
