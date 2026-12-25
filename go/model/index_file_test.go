@@ -49,15 +49,16 @@ func G(n int) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.TestingAbortAfterFile(func() error { return errors.New("crash") })
+	crash := errors.New("crash")
+	s.TestingAbortAfterFile(func() error { return crash })
 	classifier, err := scope.New(corpus)
 	if err != nil {
 		s.Close()
 		t.Fatal(err)
 	}
-	if _, err := incrementalParse(corpus, s, classifier); err != nil {
+	if _, err := incrementalParse(corpus, s, classifier); !errors.Is(err, crash) {
 		s.Close()
-		t.Fatal(err)
+		t.Fatalf("incremental parse error = %v, want simulated crash", err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -182,10 +183,11 @@ func TestCrashMidFileKeepsPreviousVersion(t *testing.T) {
 		s.Close()
 		t.Fatal(err)
 	}
-	s.TestingAbortAfterFile(func() error { return errors.New("crash") })
-	if _, err := incrementalParse(corpus, s, classifier); err != nil {
+	crash := errors.New("crash")
+	s.TestingAbortAfterFile(func() error { return crash })
+	if _, err := incrementalParse(corpus, s, classifier); !errors.Is(err, crash) {
 		s.Close()
-		t.Fatal(err)
+		t.Fatalf("incremental parse error = %v, want simulated crash", err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
