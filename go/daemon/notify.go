@@ -5,49 +5,126 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/marcelocantos/sawmill/fdusage"
 )
 
-// notifyTimeout bounds the hand-off to blurter, which only spools.
-const notifyTimeout = 10 * time.Second
+const (
+	descriptorNotice  = "descriptor-budget"
+	measurementNotice = "descriptor-measurement"
+	coverageNotice    = "watch-coverage"
+	noticeTimeout     = 5 * time.Second
+	noticeBodyLimit   = 4096 // Jevons rejects larger bodies
+)
 
-// checkDescriptors reports a process over its descriptor budget, or a tree
-// left unwatched because of it, and reports the recovery once both clear.
-// Repeating a problem is safe: blurter deduplicates and re-notifies.
-func (s *Server) checkDescriptors(u fdusage.Usage, unwatched []string) {
-	if !u.OverBudget() && len(unwatched) == 0 {
-		if s.alerting {
-			s.alerting = false
-			s.notify("ok", "sawmill descriptor usage back within budget", u.String())
-		}
-		return
-	}
-	body := u.String()
-	if len(unwatched) > 0 {
-		body += "\nnot watched: " + strings.Join(unwatched, ", ")
-	}
-	log.Printf("sawmill: ERROR: descriptor budget: %s", strings.ReplaceAll(body, "\n", "; "))
-	s.alerting = true
-	s.notify("problem", "sawmill is over its descriptor budget", body)
+type noticeState struct {
+	title string
+	body  string
 }
 
-// blurterNotify posts to blurter, the local notification daemon, where it is
-// installed.
-func blurterNotify(severity, subject, body string) {
-	path, err := exec.LookPath("blurter")
-	if err != nil {
+// checkDescriptors reconciles independent facts. A failed reading cannot
+// establish that a descriptor-budget problem has recovered.
+func (s *Server) checkDescriptors(u fdusage.Usage, measurementErr error, unwatched []string) {
+	if measurementErr != nil {
+		s.reconcileNotice(measurementNotice, noticeState{
+			title: "Sawmill cannot measure descriptor usage",
+			body:  measurementErr.Error(),
+		})
+	} else {
+		s.reconcileNotice(measurementNotice, noticeState{})
+		var state noticeState
+		if u.OverBudget() {
+			state = noticeState{"Sawmill is over its descriptor budget", u.String()}
+		}
+		s.reconcileNotice(descriptorNotice, state)
+	}
+
+	var state noticeState
+	if len(unwatched) > 0 {
+		state.title = "Sawmill has projects without live file watching"
+		var body strings.Builder
+		body.WriteString("Queries refresh these projects from disk.\n\n")
+		for i, line := range unwatched {
+			line = strings.ToValidUTF8(line, "\uFFFD")
+			const summarySpace = 80
+			if body.Len()+len(line)+1 > noticeBodyLimit-summarySpace {
+				fmt.Fprintf(&body, "See the Sawmill log for %d more project(s).", len(unwatched)-i)
+				break
+			}
+			body.WriteString(line)
+			body.WriteByte('\n')
+		}
+		state.body = body.String()
+	}
+	s.reconcileNotice(coverageNotice, state)
+}
+
+// The reaper owns the cache of successful sends. An unknown key is sent
+// even when clear, to reconcile any notice left by the last process.
+func (s *Server) reconcileNotice(key string, desired noticeState) {
+	if previous, ok := s.notices[key]; ok && previous == desired {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, path, "send", "--app", "sawmill", "--key", "descriptors",
-		"--severity", severity, "--subject", subject, "--body", body).CombinedOutput()
-	if err != nil {
-		log.Printf("sawmill: blurter send failed: %v: %s", err, out)
+	if desired.title != "" {
+		log.Printf("sawmill: WARNING: %s: %s", desired.title, desired.body)
 	}
+	if err := s.notify(key, desired); err != nil {
+		// A failure may have happened after Jevons acted. Reconcile again
+		// even if the next observation matches the last acknowledged one.
+		delete(s.notices, key)
+		log.Printf("sawmill: ERROR: Jevons notice %q: %v", key, err)
+		return
+	}
+	if s.notices == nil {
+		s.notices = make(map[string]noticeState)
+	}
+	s.notices[key] = desired
+}
+
+func jevonsNotify(key string, state noticeState) error {
+	path, err := exec.LookPath("jevons-standalone")
+	if err != nil {
+		path, err = exec.LookPath("jevons")
+		if err != nil {
+			return fmt.Errorf("no Jevons notification executable on PATH: %w", err)
+		}
+	}
+
+	op := "clear"
+	if state.title != "" {
+		op = "raise"
+	}
+	args := []string{"notify", op, "--source", "sawmill", "--key", key}
+	if op == "raise" {
+		args = append(args, "--title", state.title, "--body", state.body)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), noticeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, args...)
+	if os.Getenv("JEVONS_HOME") == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("locating the Jevons service home: %w", err)
+		}
+		cmd.Env = append(os.Environ(), "JEVONS_HOME="+filepath.Join(home, ".local", "share", "jevons-standalone"))
+	}
+	out, err := cmd.CombinedOutput()
+	message := strings.TrimSpace(string(out))
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w: %s", op, err, message)
+	}
+	if message != "" {
+		log.Printf("sawmill: Jevons notice %q: %s", key, message)
+	}
+	return nil
 }

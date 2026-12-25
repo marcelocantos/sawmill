@@ -53,7 +53,7 @@ go/
   semdiff/          — Structural AST diffing (moves, renames, signatures, data formats)
   bisect/           — Semantic git bisect (binary search on structural predicates)
   index/            — Symbol extraction from Tree-sitter trees
-  watcher/          — File system watcher with debouncing (fsnotify)
+  watcher/          — File system watcher with debouncing
 tapper/
   install.rb        — formula install stanza (tapper input)
   formula_includes.rb — formula service block (tapper input)
@@ -99,15 +99,16 @@ Each model ties together:
   bounded LRU (100). A transient forest is built only for codegen and
   similar tools
 - A `Store` (SQLite: file metadata, symbol index, recipes, conventions)
-- A `Watcher` for live incremental updates (fsnotify with debouncing),
+- A `Watcher` for live incremental updates (kqueue or fsnotify, with debouncing),
   confined to the project root and to owned scope: symlinks are not
   followed out of the tree, and library dirs are indexed but not watched
   (one descriptor per watched file on macOS)
-- Descriptors are bounded: the daemon lowers its own limit to `fdusage.Cap`
-  (a launchd soft limit does nothing, Go raises it), a tree that would not
-  fit is loaded without a watcher (queries still refresh by file time), and
-  the daemon alerts through `blurter` when installed. fsnotify below 1.10.0
-  leaks every descriptor on Close
+- The daemon lowers its descriptor limit to `fdusage.Cap` and leaves a
+  reserve for sockets and indexing. Kqueue enrollment checks a shared
+  budget at startup and on growth, and releases old subtrees on moves.
+  Incomplete coverage falls back to refreshing on every query. The
+  daemon reports coverage loss, high usage and measurement failures as
+  keyed Jevons notices and reconciles those notices on startup.
 
 All transforms produce diff previews. Changes are only written on explicit
 `apply` (with backup files for `undo`).

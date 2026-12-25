@@ -37,11 +37,9 @@ type Server struct {
 	http     *mcpsrv.StreamableHTTPServer
 	pool     *modelpool.Pool
 	sessions *sessionRegistry
-	// notify raises a condition where someone will see it; a log line alone
-	// was written 11,838 times without anyone reading it. alerting is set
-	// while a descriptor problem is open. Both belong to the reaper.
-	notify   func(severity, subject, body string)
-	alerting bool
+	// Notice delivery and its last acknowledged state belong to the reaper.
+	notify  func(string, noticeState) error
+	notices map[string]noticeState
 }
 
 // SessionIdleTimeout is how long a session may go without a tool call before
@@ -200,7 +198,7 @@ func New(version string) *Server {
 		http:     httpSrv,
 		pool:     pool,
 		sessions: sessions,
-		notify:   blurterNotify,
+		notify:   jevonsNotify,
 	}
 }
 
@@ -252,6 +250,11 @@ func (s *Server) Start(addr string) error {
 func (s *Server) reapSessions(stop <-chan struct{}) {
 	ticker := time.NewTicker(sessionSweepInterval)
 	defer ticker.Stop()
+	checkDescriptors := func() {
+		u, err := fdusage.Read()
+		s.checkDescriptors(u, err, s.pool.Unwatched())
+	}
+	checkDescriptors()
 	for {
 		select {
 		case <-stop:
@@ -260,14 +263,7 @@ func (s *Server) reapSessions(stop <-chan struct{}) {
 			if n := s.sessions.reapIdle(SessionIdleTimeout); n > 0 {
 				log.Printf("sawmill: reaped %d idle session(s)", n)
 			}
-			// Descriptor usage is checked on the same tick because the two
-			// are related: sessions that never go away are what keep watchers
-			// — and their descriptors — alive. Saying so in the log is the
-			// whole point; the previous failure was silent right up until
-			// accept() started failing.
-			if u, err := fdusage.Read(); err == nil {
-				s.checkDescriptors(u, s.pool.Unwatched())
-			}
+			checkDescriptors()
 		}
 	}
 }

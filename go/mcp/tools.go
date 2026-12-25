@@ -132,7 +132,9 @@ func (h *Handler) handleParse(args map[string]any) (string, bool, error) {
 	}
 	m := h.phase.model
 	// A pooled model loaded by another session may have no watcher.
-	m.Refresh()
+	if err := m.Refresh(); err != nil {
+		return fmt.Sprintf("refreshing %s: %v", m.Root, err), true, nil
+	}
 
 	// Build summary from the store (avoids ForestSnapshot).
 	fileCount, err := m.Store.FileCount()
@@ -159,8 +161,8 @@ func (h *Handler) handleParse(args map[string]any) (string, bool, error) {
 	for lang, count := range summary {
 		fmt.Fprintf(&sb, "  %s: %d\n", lang, count)
 	}
-	if m.Unwatched != "" {
-		fmt.Fprintf(&sb, "WARNING: not watching this tree: %s\n", m.Unwatched)
+	if err := m.WatchFailure(); err != nil {
+		fmt.Fprintf(&sb, "WARNING: not watching this tree: %v\n", err)
 	}
 
 	return sb.String(), false, nil
@@ -1606,14 +1608,16 @@ func (h *Handler) handleApply(args map[string]any) (string, bool, error) {
 		changedPaths = append(changedPaths, c.Path)
 	}
 	for _, r := range p.pending.Renames {
-		changedPaths = append(changedPaths, r.To)
+		changedPaths = append(changedPaths, r.From, r.To)
 	}
 
 	applied := totalPending
 	p.pending = nil
 
 	if len(changedPaths) > 0 {
-		p.model.ReindexNow(changedPaths)
+		if err := p.model.ReindexNow(changedPaths); err != nil {
+			return fmt.Sprintf("Applied %d change(s) and created backups, but refreshing the index failed: %v", applied, err), true, nil
+		}
 	}
 
 	msg := fmt.Sprintf("Applied %d change(s). Backups created. Call undo to revert.", applied)

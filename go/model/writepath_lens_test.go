@@ -187,7 +187,7 @@ func measureWritePathRun(t *testing.T, run int) (measuredRun, int64, error) {
 		if err != nil {
 			return err
 		}
-		if err := incrementalParse(corpus, s, classifier); err != nil {
+		if _, err := incrementalParse(corpus, s, classifier); err != nil {
 			return err
 		}
 		return s.RecomputeImportance()

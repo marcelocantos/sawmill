@@ -27,7 +27,7 @@
 	<key>ExitTimeOut</key>
 	<integer>10</integer>
 	<key>ProcessType</key>
-	<string>Standard</string>
+	<string>Interactive</string>
 	<!-- Go raises the soft limit to the hard one, so only the hard limit binds. -->
 	<key>SoftResourceLimits</key>
 	<dict>

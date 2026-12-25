@@ -104,11 +104,12 @@ func (h *Handler) autoBind(tool string, args map[string]any) (string, bool) {
 			if err := h.bindLocked(abs); err != nil {
 				return fmt.Sprintf("binding %s: %v", abs, err), true
 			}
-			return "", false
 		}
 	}
 	if h.phase != nil {
-		h.phase.model.Refresh()
+		if err := h.phase.model.Refresh(); err != nil {
+			return fmt.Sprintf("refreshing %s: %v", h.phase.model.Root, err), true
+		}
 	}
 	return "", false
 }

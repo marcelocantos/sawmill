@@ -4,6 +4,7 @@
 package model
 
 import (
+	"database/sql"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/marcelocantos/sawmill/fdusage"
+	"github.com/marcelocantos/sawmill/paths"
 )
 
 func fdRepo(t *testing.T, files int) string {
@@ -102,19 +104,91 @@ func TestLoadOverDescriptorBudgetDegradesVisibly(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = m.Close() })
 
-	if m.Unwatched == "" {
+	if m.WatchFailure() == nil {
 		t.Fatal("Unwatched is empty, want the reason the tree is not watched")
 	}
 	added := filepath.Join(root, "added.go")
 	if err := os.WriteFile(added, []byte("package main\n\nfunc lateArrival() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m.Refresh()
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
 	found, err := m.FindSymbols("lateArrival", "")
 	if err != nil {
 		t.Fatalf("FindSymbols: %v", err)
 	}
 	if len(found) != 1 {
 		t.Errorf("symbols after Refresh = %d, want 1", len(found))
+	}
+}
+
+func TestLoadDropsOfflineDeletions(t *testing.T) {
+	root := t.TempDir()
+	gone := filepath.Join(root, "gone.go")
+	if err := os.WriteFile(gone, []byte("package p\nfunc OfflineDeletion() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := m.FileCount(); n != 1 {
+		t.Fatalf("initial file count = %d, want 1", n)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if n := reopened.FileCount(); n != 0 {
+		t.Fatalf("file count after offline deletion = %d, want 0", n)
+	}
+}
+
+func TestRefreshRetriesFailedIndexWrite(t *testing.T) {
+	root := t.TempDir()
+	m, err := Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	db, err := sql.Open("sqlite", paths.StorePath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TRIGGER block_index BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT, 'blocked'); END"); err != nil {
+		t.Fatal(err)
+	}
+	// Library files are indexed by Refresh but deliberately unwatched.
+	dir := filepath.Join(root, "node_modules")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "late.js")
+	if err := os.WriteFile(path, []byte("export function RetryIndex() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(); err == nil {
+		t.Error("Refresh succeeded despite the blocked write")
+	}
+	if n := m.FileCount(); n != 0 {
+		t.Fatalf("file count during failed write = %d, want 0", n)
+	}
+	if _, err := db.Exec("DROP TRIGGER block_index"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if n := m.FileCount(); n != 1 {
+		t.Fatalf("file count after SQLite recovered = %d, want 1", n)
 	}
 }

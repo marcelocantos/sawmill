@@ -146,3 +146,14 @@ func TestLibraryDirectoriesAreNotWatched(t *testing.T) {
 		return filepath.Base(ev.Path) == "app.js"
 	})
 }
+
+func TestWatchRefusesSymlinkAsProjectRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(t.TempDir(), root); err != nil {
+		t.Fatal(err)
+	}
+	if w, _, err := watcher.Watch(root, newTestClassifier(t, root)); err == nil {
+		w.Close()
+		t.Fatal("watcher accepted a symlink as its root")
+	}
+}

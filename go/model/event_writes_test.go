@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/marcelocantos/sawmill/store"
-	"github.com/marcelocantos/sawmill/watcher"
 )
 
 func TestEventWriteBudget(t *testing.T) {
@@ -59,7 +58,9 @@ func eventBytes(t *testing.T, n int) int64 {
 		if err := os.WriteFile(p, []byte("package example\nfunc "+name+"(){}\nfunc Caller(){"+name+"()}\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		m.applyEvent(watcher.FileEvent{Kind: watcher.Modified, Path: p})
+		if err := m.reparse(p); err != nil {
+			t.Fatal(err)
+		}
 		// Include the full refresh, even if the debounce has not fired yet.
 		if err := s.RecomputeImportance(); err != nil {
 			t.Fatal(err)

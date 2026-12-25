@@ -55,6 +55,7 @@ until launchctl bootstrap "$DOMAIN" "$DEST" 2>/dev/null; do
   n=$((n + 1))
   if [ "$n" -ge 30 ]; then
     launchctl bootstrap "$DOMAIN" "$DEST"
+    break
   fi
   sleep 1
 done

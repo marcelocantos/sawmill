@@ -1,22 +1,25 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-package daemon_test
+package daemon
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	mcpclient "github.com/mark3labs/mcp-go/client"
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 
-	"github.com/marcelocantos/sawmill/daemon"
+	"github.com/marcelocantos/sawmill/fdusage"
 )
 
 // writeTempGoFile creates a minimal Go source file in dir so the model has
@@ -48,7 +51,8 @@ func startServer(t *testing.T) string {
 	t.Helper()
 
 	addr := freePort(t)
-	srv := daemon.New("test")
+	srv := New("test")
+	srv.notify = func(string, noticeState) error { return nil }
 
 	go func() {
 		_ = srv.Start(addr)
@@ -209,4 +213,105 @@ func TestParseRequiresPath(t *testing.T) {
 	if !isErr {
 		t.Errorf("expected error when parsing without a path, got: %s", text)
 	}
+}
+
+// Two real MCP sessions share an unwatched model. A query that binds the
+// second session must see the edit made since the first session loaded it.
+func TestFirstMCPQueryRefreshesUnwatchedModel(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("kqueue uses one descriptor per file")
+	}
+	root := t.TempDir()
+	for i := range 140 {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("file%d.txt", i)), []byte("watch filler\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	url := startServer(t)
+	first, second := dialClient(t, url), dialClient(t, url)
+	restrictDescriptors(t)
+	parsed, failed := callTool(t, first, "parse", map[string]any{"path": root})
+	if failed || !strings.Contains(parsed, "WARNING: not watching") {
+		t.Fatalf("expected an unwatched model, got %s", parsed)
+	}
+	if err := os.WriteFile(filepath.Join(root, "new.go"), []byte("package p\nfunc AfterBinding() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	found, failed := callTool(t, second, "find_symbol", map[string]any{"root": root, "symbol": "AfterBinding"})
+	if failed || !strings.Contains(found, "new.go") {
+		t.Fatalf("first query did not see the file: %s", found)
+	}
+}
+
+func TestMCPQueriesContinueAfterWatcherLosesCoverage(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("kqueue uses one descriptor per file")
+	}
+	testRoot := t.TempDir()
+	root, incoming := filepath.Join(testRoot, "project"), filepath.Join(testRoot, "incoming")
+	for _, dir := range []string{root, incoming} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 140 {
+		if err := os.WriteFile(filepath.Join(incoming, fmt.Sprintf("file%d.txt", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	url := startServer(t)
+	client := dialClient(t, url)
+	restrictDescriptors(t)
+	parsed, failed := callTool(t, client, "parse", map[string]any{"path": root})
+	if failed || strings.Contains(parsed, "WARNING: not watching") {
+		t.Fatalf("expected live coverage on the small tree, got %s", parsed)
+	}
+	moved := filepath.Join(root, "moved")
+	if err := os.Rename(incoming, moved); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		parsed, failed = callTool(t, client, "parse", nil)
+		if failed {
+			t.Fatalf("model stopped serving MCP: %s", parsed)
+		}
+		if strings.Contains(parsed, "WARNING: not watching") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("MCP did not report loss of watcher coverage")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if err := os.WriteFile(filepath.Join(moved, "current.go"), []byte("package p\nfunc AfterCoverageLoss() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	found, failed := callTool(t, client, "find_symbol", map[string]any{"symbol": "AfterCoverageLoss"})
+	if failed || !strings.Contains(found, "current.go") {
+		t.Fatalf("query did not see the edit after watcher loss: %s", found)
+	}
+}
+
+func restrictDescriptors(t *testing.T) {
+	t.Helper()
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	count, err := fdusage.Count()
+	if err != nil {
+		t.Fatal(err)
+	}
+	testLimit := limit
+	testLimit.Cur = uint64(count + 80)
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &testLimit); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+			t.Error(err)
+		}
+	})
 }

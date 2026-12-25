@@ -105,7 +105,9 @@ func applySpecsToRoot(loader ModelLoader, root string, specs []transformSpec, fo
 		defer release()
 	}
 	// A pooled model may have no watcher.
-	m.Refresh()
+	if err := m.Refresh(); err != nil {
+		return RootDiffBundle{Error: fmt.Sprintf("refreshing model: %v", err)}
+	}
 
 	pending := make(map[string][]byte)
 	var allDiffs []string

@@ -55,7 +55,7 @@ func G(n int) int {
 		s.Close()
 		t.Fatal(err)
 	}
-	if err := incrementalParse(corpus, s, classifier); err != nil {
+	if _, err := incrementalParse(corpus, s, classifier); err != nil {
 		s.Close()
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func G(n int) int {
 		t.Fatalf("files = %d after crash, want 0", n)
 	}
 
-	if err := incrementalParse(corpus, s, classifier); err != nil {
+	if _, err := incrementalParse(corpus, s, classifier); err != nil {
 		t.Fatal(err)
 	}
 	hash, err = s.CheckFile(srcPath, info.ModTime())
@@ -128,7 +128,7 @@ func G(n int) int {
 		t.Fatalf("refs = %+v", refs)
 	}
 
-	if err := incrementalParse(corpus, s, classifier); err != nil {
+	if _, err := incrementalParse(corpus, s, classifier); err != nil {
 		t.Fatal(err)
 	}
 	ids, err = s.SymbolIDsByName("Fn", "function", 5)
@@ -167,7 +167,7 @@ func TestCrashMidFileKeepsPreviousVersion(t *testing.T) {
 		s.Close()
 		t.Fatal(err)
 	}
-	if err := incrementalParse(corpus, s, classifier); err != nil {
+	if _, err := incrementalParse(corpus, s, classifier); err != nil {
 		s.Close()
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestCrashMidFileKeepsPreviousVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.TestingAbortAfterFile(func() error { return errors.New("crash") })
-	if err := incrementalParse(corpus, s, classifier); err != nil {
+	if _, err := incrementalParse(corpus, s, classifier); err != nil {
 		s.Close()
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestCrashMidFileKeepsPreviousVersion(t *testing.T) {
 		t.Fatalf("stored mtime already matches the edit (hash %q); the next parse would skip it", hash)
 	}
 
-	if err := incrementalParse(corpus, s, classifier); err != nil {
+	if _, err := incrementalParse(corpus, s, classifier); err != nil {
 		t.Fatal(err)
 	}
 	syms, err = s.SymbolsInFile(srcPath)

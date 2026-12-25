@@ -8,17 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 
-	"github.com/marcelocantos/sawmill/fdusage"
 	"github.com/marcelocantos/sawmill/scope"
 )
 
@@ -47,8 +44,8 @@ const debounceDuration = 100 * time.Millisecond
 
 // Watcher watches a directory tree for file changes.
 type Watcher struct {
-	fw   *fsnotify.Watcher
-	done chan struct{}
+	backend *watchBackend
+	done    chan struct{}
 	// root is the absolute directory this watcher is confined to, left
 	// unresolved so paths match the classifier's own root.
 	root string
@@ -61,9 +58,10 @@ type Watcher struct {
 	closed       sync.Once
 	classifier   *scope.Classifier
 	// stopped is closed when run returns.
-	stopped chan struct{}
-	// headroom is how many more descriptors this watcher may open.
-	headroom int
+	stopped  chan struct{}
+	mu       sync.Mutex
+	failure  error
+	closeErr error
 }
 
 // Watch starts watching root and its non-ignored, non-library subdirectories.
@@ -73,11 +71,9 @@ type Watcher struct {
 // watching /Applications and / itself:
 //
 //   - Nothing outside root is ever watched. Directory symlinks are not
-//     followed, and every candidate path is re-checked against root, so a
-//     symlink inside the tree cannot drag an unrelated subtree into the watch
-//     set.
+//     followed. Each backend keeps the watched paths beneath root.
 //   - Library directories (node_modules, vendor, …) are indexed but not
-//     watched. On macOS, fsnotify's kqueue backend costs one file descriptor
+//     watched. On macOS, kqueue costs one file descriptor
 //     per watched *file*, and dependency trees dominate the file count by an
 //     order of magnitude while almost never changing under us.
 //
@@ -92,36 +88,29 @@ func Watch(root string, classifier *scope.Classifier) (*Watcher, <-chan FileEven
 		return nil, nil, err
 	}
 
-	if _, err := os.Stat(absRoot); err != nil {
+	// A project path can have symlinked parents (for example /var on
+	// macOS), but the final component must be a real directory.
+	info, err := os.Lstat(absRoot)
+	if err != nil {
 		return nil, nil, err
 	}
-
-	// Resolve the root once, for containment comparisons only. On macOS a
-	// temp dir is reached through /var -> /private/var, so without this every
-	// path would resolve "outside" its own root.
-	rootResolved := absRoot
-	if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
-		rootResolved = resolved
+	if !info.IsDir() {
+		return nil, nil, fmt.Errorf("watch root is not a directory: %s", absRoot)
 	}
-
-	fw, err := fsnotify.NewWatcher()
+	rootResolved, err := filepath.EvalSymlinks(absRoot)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	w := &Watcher{
-		fw:           fw,
 		done:         make(chan struct{}),
 		root:         absRoot,
 		rootResolved: rootResolved,
 		classifier:   classifier,
 		stopped:      make(chan struct{}),
-		headroom:     headroom(),
 	}
-
-	// Add root and all subdirectories recursively.
-	if err := w.addDirsRecursive(absRoot); err != nil {
-		fw.Close()
+	w.backend, err = startBackend(w)
+	if err != nil {
 		return nil, nil, err
 	}
 
@@ -133,106 +122,118 @@ func Watch(root string, classifier *scope.Classifier) (*Watcher, <-chan FileEven
 
 // Close stops the watcher and closes the events channel.
 func (w *Watcher) Close() error {
-	var err error
-	w.closed.Do(func() {
-		close(w.done)
-		// Wait for run first: it may be adding a new directory, and a watch
-		// added while fsnotify is closing is never released.
-		<-w.stopped
-		err = w.fw.Close()
-	})
-	return err
+	w.closed.Do(func() { close(w.done) })
+	<-w.stopped
+	return w.closeErr
+}
+
+// Failure reports why a running watcher stopped providing coverage.
+func (w *Watcher) Failure() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.failure
+}
+
+func (w *Watcher) fail(err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.failure = err
+	log.Printf("sawmill: ERROR: not watching %s: %v; queries refresh from disk", w.root, err)
+}
+
+type watchBackend struct {
+	events <-chan fsnotify.Event
+	errors <-chan error
+	close  func() error
+	// update extends or removes directory watches on inotify and other
+	// backends that report directory changes themselves.
+	update func(fsnotify.Event) (skip bool, err error)
+}
+
+type pendingEvent struct {
+	kind     EventKind
+	deadline time.Time
+}
+
+type debounceWindow map[string]pendingEvent
+
+func (window debounceWindow) add(path string, kind EventKind, now time.Time) {
+	if existing, ok := window[path]; ok {
+		kind = existing.kind
+	}
+	window[path] = pendingEvent{kind: kind, deadline: now.Add(debounceDuration)}
+}
+
+// flush publishes due events and returns the next deadline, if any.
+func (window debounceWindow) flush(now time.Time, emit func(FileEvent) bool) time.Time {
+	var next time.Time
+	for path, ev := range window {
+		if !ev.deadline.After(now) {
+			if !emit(FileEvent{Path: path, Kind: ev.kind}) {
+				return time.Time{}
+			}
+			delete(window, path)
+		} else if next.IsZero() || ev.deadline.Before(next) {
+			next = ev.deadline
+		}
+	}
+	return next
 }
 
 // run is the background goroutine that debounces events and forwards them.
 func (w *Watcher) run(out chan<- FileEvent) {
 	defer close(w.stopped)
 	defer close(out)
+	defer func() {
+		w.closeErr = w.backend.close()
+		if w.closeErr != nil {
+			log.Printf("sawmill: closing watcher for %s: %v", w.root, w.closeErr)
+		}
+	}()
 
-	// pending holds the earliest-seen kind and the flush deadline per path.
-	type entry struct {
-		kind     EventKind
-		deadline time.Time
-	}
-	pending := make(map[string]entry)
-
+	pending := make(debounceWindow)
 	timer := time.NewTimer(time.Hour) // will be reset below
 	timer.Stop()
-
-	resetTimer := func() {
-		// Find the earliest deadline.
-		var earliest time.Time
-		for _, e := range pending {
-			if earliest.IsZero() || e.deadline.Before(earliest) {
-				earliest = e.deadline
-			}
-		}
-		if !earliest.IsZero() {
-			timer.Reset(time.Until(earliest))
-		}
-	}
-
-	flush := func() {
-		now := time.Now()
-		for path, e := range pending {
-			if !e.deadline.After(now) {
-				select {
-				case out <- FileEvent{Path: path, Kind: e.kind}:
-				default:
-					// Drop if consumer is not keeping up.
-				}
-				delete(pending, path)
-			}
-		}
-		resetTimer()
-	}
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-w.done:
-			// Flush remaining events before exiting.
-			for path, e := range pending {
-				select {
-				case out <- FileEvent{Path: path, Kind: e.kind}:
-				default:
-				}
-				delete(pending, path)
-			}
-			timer.Stop()
 			return
 
-		case ev, ok := <-w.fw.Events:
+		case ev, ok := <-w.backend.events:
 			if !ok {
+				// The native backend publishes its terminal error before
+				// closing its event channel.
+				if err, ok := <-w.backend.errors; ok {
+					w.fail(err)
+				} else {
+					w.fail(errors.New("watch backend stopped"))
+				}
 				return
+			}
+			if w.backend.update != nil {
+				skip, err := w.backend.update(ev)
+				if err != nil {
+					w.fail(err)
+					return
+				}
+				if skip {
+					continue
+				}
 			}
 
 			var kind EventKind
 			switch {
 			case ev.Has(fsnotify.Create):
 				kind = Created
-				// If a new *real* directory is created, start watching it.
-				// Lstat, not Stat: Stat follows symlinks, so a link to an
-				// outside directory looked like a directory to watch and the
-				// walk then pulled that whole tree in — which is how a project
-				// watcher ended up holding /Applications.
-				if info, err := os.Lstat(ev.Name); err == nil && info.IsDir() {
-					w.headroom = headroom()
-					if err := w.addDirsRecursive(ev.Name); errors.Is(err, ErrDescriptorBudget) {
-						log.Printf("sawmill: ERROR: not watching new directory %s: %v; queries still see its changes", ev.Name, err)
-					}
-					continue
-				}
 			case ev.Has(fsnotify.Write):
 				kind = Modified
 			case ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename):
 				kind = Removed
 			default:
-				// Chmod lands here deliberately. On macOS the kqueue backend
-				// reports NOTE_ATTRIB as Chmod, and an atime update counts —
-				// so treating it as a modification meant that merely *reading*
-				// a file scheduled a reparse. Anything that walks the tree
-				// (ripgrep, a backup pass, Spotlight) then triggered a reparse
-				// of everything it touched. Content changes arrive as Write.
+				// Attribute events can come from merely reading a file.
+				// Content changes arrive as Write.
 				continue
 			}
 
@@ -240,24 +241,31 @@ func (w *Watcher) run(out chan<- FileEvent) {
 				continue
 			}
 
-			deadline := time.Now().Add(debounceDuration)
-			if existing, ok := pending[ev.Name]; ok {
-				// Preserve the original kind; push the deadline forward.
-				pending[ev.Name] = entry{kind: existing.kind, deadline: deadline}
-			} else {
-				pending[ev.Name] = entry{kind: kind, deadline: deadline}
+			wasEmpty := len(pending) == 0
+			pending.add(ev.Name, kind, time.Now())
+			if wasEmpty {
+				timer.Reset(time.Until(pending[ev.Name].deadline))
 			}
-			resetTimer()
 
 		case <-timer.C:
-			flush()
-
-		case err, ok := <-w.fw.Errors:
-			if !ok {
-				return
+			next := pending.flush(time.Now(), func(event FileEvent) bool {
+				select {
+				case out <- event:
+					return true
+				case <-w.done:
+					return false
+				}
+			})
+			if !next.IsZero() {
+				timer.Reset(time.Until(next))
 			}
-			// Suppress watcher errors — non-critical, keep running.
-			_ = err
+
+		case err, ok := <-w.backend.errors:
+			if !ok {
+				err = errors.New("watch backend stopped")
+			}
+			w.fail(err)
+			return
 		}
 	}
 }
@@ -301,84 +309,19 @@ func (w *Watcher) shouldWatchDir(path string) bool {
 	return true
 }
 
-// addDirsRecursive adds dir and its watchable subdirectories to fw.
-//
-// filepath.WalkDir does not follow symlinks, so a symlinked directory arrives
-// here as a non-directory entry and is skipped by the d.IsDir() test. The
-// explicit contains check covers the other way in — dir itself having been
-// reached through a link.
-func (w *Watcher) addDirsRecursive(dir string) error {
-	if !w.contains(dir) {
-		return nil
-	}
-	return filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil // skip unreadable entries
-		}
-		if !d.IsDir() {
-			return nil
-		}
-		if !w.shouldWatchDir(path) {
-			return filepath.SkipDir
-		}
-		if !w.contains(path) {
-			return filepath.SkipDir
-		}
-		if err := w.reserve(path); err != nil {
-			return err
-		}
-		return w.fw.Add(path)
-	})
-}
-
-// headroom reads the descriptors watching may still open. inotify costs none
-// per file, so only the kqueue platforms are bounded.
-func headroom() int {
-	if runtime.GOOS == "linux" {
-		return math.MaxInt
-	}
-	n, err := fdusage.WatchHeadroom()
-	if err != nil {
-		log.Printf("sawmill: cannot read descriptor usage, watching unbounded: %v", err)
-		return math.MaxInt
-	}
-	return n
-}
-
-// reserve takes the cost of watching dir from the headroom. fsnotify's kqueue
-// backend opens the directory and every entry in it.
-func (w *Watcher) reserve(dir string) error {
-	if w.headroom == math.MaxInt {
-		return nil
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil // fsnotify reports an unreadable directory itself
-	}
-	cost := 1 + len(entries)
-	if cost > w.headroom {
-		return fmt.Errorf("%w (%s needs %d more, %d left)", ErrDescriptorBudget, dir, cost, max(w.headroom, 0))
-	}
-	w.headroom -= cost
-	return nil
-}
-
 // isRelevant reports whether a file change should be forwarded. Hidden files,
 // files in ignored directories, and symlinks are dropped.
 //
-// Symlinks are dropped for two reasons. Indexing one would follow it and pull
-// content from outside the root into the model. And on macOS the kqueue
-// backend opens the link path — which resolves to the target — so a change
-// anywhere in a linked-to directory surfaces as a modification of the link
-// itself. That happens inside fsnotify, below the containment check, so the
-// only place to stop it is here.
-//
-// A path that no longer exists is not treated as a symlink: removals must
-// still be reported.
+// Symlinks are dropped so neither the watcher nor the index follows them.
+// A path that no longer exists is still eligible for a removal event.
 func (w *Watcher) isRelevant(path string) bool {
 	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return false
 	}
+	return w.relevantName(path)
+}
+
+func (w *Watcher) relevantName(path string) bool {
 	if w.classifier != nil && w.classifier.Classify(path, false) == scope.Ignored {
 		return false
 	}

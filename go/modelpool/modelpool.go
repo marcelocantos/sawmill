@@ -9,6 +9,7 @@ package modelpool
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"slices"
 	"sync"
@@ -89,14 +90,14 @@ func (p *Pool) Release(root string) {
 	}
 }
 
-// Unwatched returns the roots of pooled models that have no file watcher.
+// Unwatched describes pooled models without live filesystem coverage.
 func (p *Pool) Unwatched() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var roots []string
 	for root, e := range p.entries {
-		if e.model.Unwatched != "" {
-			roots = append(roots, root)
+		if err := e.model.WatchFailure(); err != nil {
+			roots = append(roots, fmt.Sprintf("%s: %v", root, err))
 		}
 	}
 	slices.Sort(roots)
