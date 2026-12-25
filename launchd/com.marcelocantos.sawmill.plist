@@ -26,6 +26,19 @@
 	<true/>
 	<key>ExitTimeOut</key>
 	<integer>10</integer>
+	<key>ProcessType</key>
+	<string>Standard</string>
+	<!-- Go raises the soft limit to the hard one, so only the hard limit binds. -->
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>65536</integer>
+	</dict>
+	<key>HardResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>65536</integer>
+	</dict>
 	<key>StandardOutPath</key>
 	<string>@HOME@/.local/var/log/sawmill.log</string>
 	<key>StandardErrorPath</key>
