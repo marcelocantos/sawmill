@@ -5,16 +5,26 @@
 package watcher
 
 import (
+	"errors"
+	"fmt"
+	"log"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 
+	"github.com/marcelocantos/sawmill/fdusage"
 	"github.com/marcelocantos/sawmill/scope"
 )
+
+// ErrDescriptorBudget reports that watching a tree would take the process past
+// its descriptor budget.
+var ErrDescriptorBudget = errors.New("watching would exceed the descriptor budget")
 
 // EventKind describes the type of file system change.
 type EventKind int
@@ -50,6 +60,10 @@ type Watcher struct {
 	rootResolved string
 	closed       sync.Once
 	classifier   *scope.Classifier
+	// stopped is closed when run returns.
+	stopped chan struct{}
+	// headroom is how many more descriptors this watcher may open.
+	headroom int
 }
 
 // Watch starts watching root and its non-ignored, non-library subdirectories.
@@ -66,6 +80,9 @@ type Watcher struct {
 //     watched. On macOS, fsnotify's kqueue backend costs one file descriptor
 //     per watched *file*, and dependency trees dominate the file count by an
 //     order of magnitude while almost never changing under us.
+//
+// A tree that does not fit the descriptor budget is refused whole, with
+// ErrDescriptorBudget, and nothing is left open.
 //
 // It returns a Watcher and a channel that receives debounced FileEvents.
 // The caller must call Close when done to release resources.
@@ -98,6 +115,8 @@ func Watch(root string, classifier *scope.Classifier) (*Watcher, <-chan FileEven
 		root:         absRoot,
 		rootResolved: rootResolved,
 		classifier:   classifier,
+		stopped:      make(chan struct{}),
+		headroom:     headroom(),
 	}
 
 	// Add root and all subdirectories recursively.
@@ -117,6 +136,9 @@ func (w *Watcher) Close() error {
 	var err error
 	w.closed.Do(func() {
 		close(w.done)
+		// Wait for run first: it may be adding a new directory, and a watch
+		// added while fsnotify is closing is never released.
+		<-w.stopped
 		err = w.fw.Close()
 	})
 	return err
@@ -124,6 +146,7 @@ func (w *Watcher) Close() error {
 
 // run is the background goroutine that debounces events and forwards them.
 func (w *Watcher) run(out chan<- FileEvent) {
+	defer close(w.stopped)
 	defer close(out)
 
 	// pending holds the earliest-seen kind and the flush deadline per path.
@@ -193,7 +216,10 @@ func (w *Watcher) run(out chan<- FileEvent) {
 				// walk then pulled that whole tree in — which is how a project
 				// watcher ended up holding /Applications.
 				if info, err := os.Lstat(ev.Name); err == nil && info.IsDir() {
-					_ = w.addDirsRecursive(ev.Name)
+					w.headroom = headroom()
+					if err := w.addDirsRecursive(ev.Name); errors.Is(err, ErrDescriptorBudget) {
+						log.Printf("sawmill: ERROR: not watching new directory %s: %v; queries still see its changes", ev.Name, err)
+					}
 					continue
 				}
 			case ev.Has(fsnotify.Write):
@@ -298,8 +324,43 @@ func (w *Watcher) addDirsRecursive(dir string) error {
 		if !w.contains(path) {
 			return filepath.SkipDir
 		}
+		if err := w.reserve(path); err != nil {
+			return err
+		}
 		return w.fw.Add(path)
 	})
+}
+
+// headroom reads the descriptors watching may still open. inotify costs none
+// per file, so only the kqueue platforms are bounded.
+func headroom() int {
+	if runtime.GOOS == "linux" {
+		return math.MaxInt
+	}
+	n, err := fdusage.WatchHeadroom()
+	if err != nil {
+		log.Printf("sawmill: cannot read descriptor usage, watching unbounded: %v", err)
+		return math.MaxInt
+	}
+	return n
+}
+
+// reserve takes the cost of watching dir from the headroom. fsnotify's kqueue
+// backend opens the directory and every entry in it.
+func (w *Watcher) reserve(dir string) error {
+	if w.headroom == math.MaxInt {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil // fsnotify reports an unreadable directory itself
+	}
+	cost := 1 + len(entries)
+	if cost > w.headroom {
+		return fmt.Errorf("%w (%s needs %d more, %d left)", ErrDescriptorBudget, dir, cost, max(w.headroom, 0))
+	}
+	w.headroom -= cost
+	return nil
 }
 
 // isRelevant reports whether a file change should be forwarded. Hidden files,

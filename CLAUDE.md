@@ -103,6 +103,11 @@ Each model ties together:
   confined to the project root and to owned scope: symlinks are not
   followed out of the tree, and library dirs are indexed but not watched
   (one descriptor per watched file on macOS)
+- Descriptors are bounded: the daemon lowers its own limit to `fdusage.Cap`
+  (a launchd soft limit does nothing, Go raises it), a tree that would not
+  fit is loaded without a watcher (queries still refresh by file time), and
+  the daemon alerts through `blurter` when installed. fsnotify below 1.10.0
+  leaks every descriptor on Close
 
 All transforms produce diff previews. Changes are only written on explicit
 `apply` (with backup files for `undo`).

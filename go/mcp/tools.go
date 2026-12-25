@@ -131,6 +131,8 @@ func (h *Handler) handleParse(args map[string]any) (string, bool, error) {
 		h.phase = &boundPhase{model: m, release: release}
 	}
 	m := h.phase.model
+	// A pooled model loaded by another session may have no watcher.
+	m.Refresh()
 
 	// Build summary from the store (avoids ForestSnapshot).
 	fileCount, err := m.Store.FileCount()
@@ -156,6 +158,9 @@ func (h *Handler) handleParse(args map[string]any) (string, bool, error) {
 	fmt.Fprintf(&sb, "Parsed %d file(s) in %s\n", fileCount, m.Root)
 	for lang, count := range summary {
 		fmt.Fprintf(&sb, "  %s: %d\n", lang, count)
+	}
+	if m.Unwatched != "" {
+		fmt.Fprintf(&sb, "WARNING: not watching this tree: %s\n", m.Unwatched)
 	}
 
 	return sb.String(), false, nil

@@ -37,6 +37,11 @@ type Server struct {
 	http     *mcpsrv.StreamableHTTPServer
 	pool     *modelpool.Pool
 	sessions *sessionRegistry
+	// notify raises a condition where someone will see it; a log line alone
+	// was written 11,838 times without anyone reading it. alerting is set
+	// while a descriptor problem is open. Both belong to the reaper.
+	notify   func(severity, subject, body string)
+	alerting bool
 }
 
 // SessionIdleTimeout is how long a session may go without a tool call before
@@ -195,6 +200,7 @@ func New(version string) *Server {
 		http:     httpSrv,
 		pool:     pool,
 		sessions: sessions,
+		notify:   blurterNotify,
 	}
 }
 
@@ -213,6 +219,11 @@ func poolLoader(pool *modelpool.Pool) mcp.ModelLoader {
 // SIGINT or SIGTERM.
 func (s *Server) Start(addr string) error {
 	log.Printf("sawmill HTTP MCP server listening on http://%s/mcp", addr)
+	if limit, err := fdusage.Bound(); err != nil {
+		log.Printf("sawmill: ERROR: cannot bound descriptors: %v", err)
+	} else {
+		log.Printf("sawmill: descriptor limit %d", limit)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -254,8 +265,8 @@ func (s *Server) reapSessions(stop <-chan struct{}) {
 			// — and their descriptors — alive. Saying so in the log is the
 			// whole point; the previous failure was silent right up until
 			// accept() started failing.
-			if u, err := fdusage.Read(); err == nil && u.OverBudget() {
-				log.Printf("sawmill: descriptor usage over budget: %s", u)
+			if u, err := fdusage.Read(); err == nil {
+				s.checkDescriptors(u, s.pool.Unwatched())
 			}
 		}
 	}

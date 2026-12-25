@@ -92,6 +92,9 @@ type CodebaseModel struct {
 	// stopped is closed when the manager goroutine exits.
 	stopped    chan struct{}
 	storeLease *os.File
+	// Unwatched says why the tree has no file watcher; empty when it has one.
+	// Refresh keeps answers current either way.
+	Unwatched string
 	// refreshMu serialises Refresh; seen is the modification time of every
 	// indexable file at the last Refresh (nil until the first).
 	refreshMu sync.Mutex
@@ -197,8 +200,12 @@ func Load(root string) (*CodebaseModel, error) {
 	// in.
 	summCfg := SummaryConfigFromEnv()
 
+	var unwatched string
 	w, events, err := watcher.Watch(absRoot, classifier)
-	if err != nil {
+	if errors.Is(err, watcher.ErrDescriptorBudget) {
+		unwatched = err.Error()
+		log.Printf("sawmill: ERROR: not watching %s: %v; queries still see changes, by re-checking file times on each call", absRoot, err)
+	} else if err != nil {
 		s.Close()
 		return nil, fmt.Errorf("starting watcher: %w", err)
 	}
@@ -219,6 +226,7 @@ func Load(root string) (*CodebaseModel, error) {
 		done:        make(chan struct{}),
 		stopped:     make(chan struct{}),
 		seen:        seen,
+		Unwatched:   unwatched,
 	}
 
 	// Open the git index if this directory is inside a git repo. Index HEAD in

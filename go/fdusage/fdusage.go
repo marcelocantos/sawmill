@@ -29,6 +29,44 @@ import (
 // being background noise and starts being the thing to look at first.
 const Budget = 0.5
 
+// Cap is the most descriptors the daemon allows itself. The Go runtime raises
+// the soft limit to the hard one, which on macOS is kern.maxfilesperproc
+// (245,760): enough for one process to fill the machine's file table and stop
+// everything else on it from opening a file. An owner's working set of project
+// trees needs tens of thousands, so hitting this means something is wrong.
+const Cap = 65536
+
+// watchShare is the part of the limit file watching may take. The rest is for
+// sockets, SQLite and language-server pipes, which must not fail because a
+// tree was large.
+const watchShare = 0.75
+
+// Bound lowers the soft descriptor limit to Cap and returns the limit then in
+// force. A limit already at or below Cap is left alone.
+func Bound() (uint64, error) {
+	var rl syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl); err != nil {
+		return 0, fmt.Errorf("fdusage: getrlimit: %w", err)
+	}
+	if uint64(rl.Cur) <= Cap {
+		return uint64(rl.Cur), nil
+	}
+	rl.Cur = Cap
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &rl); err != nil {
+		return 0, fmt.Errorf("fdusage: setrlimit: %w", err)
+	}
+	return Cap, nil
+}
+
+// WatchHeadroom returns how many more descriptors file watching may open.
+func WatchHeadroom() (int, error) {
+	u, err := Read()
+	if err != nil {
+		return 0, err
+	}
+	return int(float64(min(u.Limit, Cap))*watchShare) - u.Open, nil
+}
+
 // fdDir is where the kernel exposes this process's open descriptors.
 func fdDir() string {
 	if runtime.GOOS == "linux" {

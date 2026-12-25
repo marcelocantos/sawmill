@@ -104,6 +104,8 @@ func applySpecsToRoot(loader ModelLoader, root string, specs []transformSpec, fo
 	if release != nil {
 		defer release()
 	}
+	// A pooled model may have no watcher.
+	m.Refresh()
 
 	pending := make(map[string][]byte)
 	var allDiffs []string

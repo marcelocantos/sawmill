@@ -26,11 +26,6 @@
 	<true/>
 	<key>ExitTimeOut</key>
 	<integer>10</integer>
-	<key>SoftResourceLimits</key>
-	<dict>
-		<key>NumberOfFiles</key>
-		<integer>8192</integer>
-	</dict>
 	<key>StandardOutPath</key>
 	<string>@HOME@/.local/var/log/sawmill.log</string>
 	<key>StandardErrorPath</key>

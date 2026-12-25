@@ -10,6 +10,7 @@ package modelpool
 import (
 	"errors"
 	"log"
+	"slices"
 	"sync"
 	"time"
 
@@ -86,6 +87,20 @@ func (p *Pool) Release(root string) {
 			}
 		})
 	}
+}
+
+// Unwatched returns the roots of pooled models that have no file watcher.
+func (p *Pool) Unwatched() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var roots []string
+	for root, e := range p.entries {
+		if e.model.Unwatched != "" {
+			roots = append(roots, root)
+		}
+	}
+	slices.Sort(roots)
+	return roots
 }
 
 // CloseAll closes every model in the pool immediately.
