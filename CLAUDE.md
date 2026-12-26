@@ -15,8 +15,10 @@ make build                        # Build binary to bin/sawmill (from repo root)
 make test                         # Run all tests (from repo root, CI-identical)
 ```
 
-A pre-push hook (`scripts/hooks/pre-push`) runs `make test` so CI failures
-surface locally first. Enable with `git config core.hooksPath scripts/hooks`.
+Run `make gate` before pushing. It runs `make test` in a fresh checkout
+and records the tested tree in the local Git directory. The pre-push hook
+checks the attestation for each pushed tree, then runs Go build and vet.
+Enable it with `git config core.hooksPath scripts/hooks`.
 
 Requires Go 1.26+.
 

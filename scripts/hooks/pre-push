@@ -1,7 +1,27 @@
 #!/bin/sh
-# Pre-push: run the same test invocation CI runs (.github/workflows/go.yml),
-# so failures surface locally instead of on the PR. Bypass in an emergency
-# with `git push --no-verify`.
-set -e
+# Check the tree measured by make gate before running the fast sanity checks.
+set -eu
 cd "$(git rev-parse --show-toplevel)"
-make test
+
+attestation="$(git rev-parse --absolute-git-dir)/gate-attestation"
+while read -r local_ref local_sha _remote_ref _remote_sha; do
+    case "$local_ref" in
+        '(delete)') continue ;;
+    esac
+    if [ ! -f "$attestation" ]; then
+        echo 'pre-push: no gate attestation. Run make gate, then push.' >&2
+        exit 1
+    fi
+    pushed_tree=$(git rev-parse --verify "$local_sha^{tree}")
+    tree=$(sed -n 's/^tree=//p' "$attestation")
+    dirty=$(sed -n 's/^dirty=//p' "$attestation")
+    if [ "$dirty" != 0 ] || [ "$tree" != "$pushed_tree" ]; then
+        printf 'pre-push: the gate attestation does not cover %s. Run make gate on that tree, then push.\n' "$local_ref" >&2
+        exit 1
+    fi
+done
+
+cd go
+export GOWORK=off GOFLAGS=-mod=readonly
+go build ./...
+go vet ./...

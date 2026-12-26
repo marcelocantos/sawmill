@@ -1,4 +1,4 @@
-.PHONY: build test release-local release-tap bullseye
+.PHONY: build test gate release-local release-tap bullseye
 
 # The gate must depend only on this repo. A go.work anywhere up the directory
 # tree that does not list go/ makes every target here fail with "directory
@@ -15,6 +15,9 @@ build:
 # surface locally before a push, not on the PR.
 test:
 	cd go && go test ./... -count=1 -race
+
+gate:
+	./scripts/gate-attest.sh
 
 release-local:
 	goreleaser release --snapshot --clean
