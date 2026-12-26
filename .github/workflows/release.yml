@@ -52,7 +52,7 @@ jobs:
       - name: Package
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          tar czf "sawmill-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" sawmill
+          tar czf "sawmill-${VERSION}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz" sawmill -C .. NOTICE LICENSE
 
       - name: Upload
         env:

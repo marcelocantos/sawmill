@@ -27,7 +27,7 @@ floors:            # per-dimension held-tier ratchet; below floor => DRIFT
   build: 2         # Makefile + go.mod 1.26 pin used by CI
   docs: 1          # design/STABILITY/agents-guide exist; no doc CI
   perf: 0          # no Benchmark* suite
-  vcs: 1           # committed pre-push runs make test; no pre-commit
+  vcs: 1           # committed pre-push checks gate attestation; no pre-commit
   agent: 2         # CLAUDE.md, agents-guide.md, bullseye.yaml, --help-agent
 
 tiers:
@@ -502,12 +502,12 @@ items:
   # ============================== VCS / HISTORY =========================
   - id: vcs.pre-push
     dim: vcs
-    desc: Committed pre-push hook runs make test (CI-identical)
+    desc: Committed pre-push hook verifies the pushed tree against the gate attestation
     state: present
     cadence: once-must-hold
     enforce: warning
     tier: 1
-    evidence: {file: {path: scripts/hooks/pre-push, matches: 'make test'}}
+    evidence: {file: {path: scripts/hooks/pre-push, matches: 'gate-attestation'}}
 
   - id: vcs.pre-commit-hook
     dim: vcs

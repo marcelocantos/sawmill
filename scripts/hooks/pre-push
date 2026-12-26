@@ -4,7 +4,12 @@ set -eu
 cd "$(git rev-parse --show-toplevel)"
 
 attestation="$(git rev-parse --absolute-git-dir)/gate-attestation"
-while read -r local_ref local_sha _remote_ref _remote_sha; do
+strict=0
+while read -r local_ref local_sha remote_ref _remote_sha; do
+    case "$remote_ref" in
+        refs/backup/*) continue ;;
+    esac
+    strict=1
     case "$local_ref" in
         '(delete)') continue ;;
     esac
@@ -20,6 +25,8 @@ while read -r local_ref local_sha _remote_ref _remote_sha; do
         exit 1
     fi
 done
+
+[ "$strict" = 1 ] || exit 0
 
 cd go
 export GOWORK=off GOFLAGS=-mod=readonly
