@@ -315,3 +315,94 @@ func restrictDescriptors(t *testing.T) {
 		}
 	})
 }
+
+// Each query crosses the real HTTP MCP boundary and scans a live filesystem.
+// The fixture lives in library scope so debounce timing cannot mask a failure.
+func TestQuerySurvivesFileCoverageChanges(t *testing.T) {
+	baseURL := startServer(t)
+	c := dialClient(t, baseURL)
+	parent := t.TempDir()
+	for _, change := range []string{"directory-to-file", "directory-to-symlink", "case-only-rename", "unreadable-source"} {
+		t.Run(change, func(t *testing.T) {
+			fixture := filepath.Join(parent, change)
+			root := filepath.Join(fixture, "project")
+			pkg := filepath.Join(root, "node_modules", "pkg")
+			if err := os.MkdirAll(pkg, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			source := filepath.Join(pkg, "widget.js")
+			for path, name := range map[string]string{source: "Widget", filepath.Join(root, "healthy.js"): "Healthy"} {
+				if err := os.WriteFile(path, []byte("export function "+name+"() {}\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			query := func(name string) string {
+				t.Helper()
+				result, failed := callTool(t, c, "find_symbol", map[string]any{"root": root, "symbol": name})
+				if failed {
+					t.Fatalf("query %s failed: %s", name, result)
+				}
+				return result
+			}
+			if got := query("Widget"); !strings.Contains(got, "pkg/widget.js") {
+				t.Fatalf("initial query lacks the indexed file: %s", got)
+			}
+
+			outside := filepath.Join(fixture, "outside")
+			switch change {
+			case "directory-to-file", "directory-to-symlink":
+				if err := os.Rename(pkg, outside); err != nil {
+					t.Fatal(err)
+				}
+				if change == "directory-to-file" {
+					if err := os.WriteFile(pkg, nil, 0o644); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.Symlink(outside, pkg); err != nil {
+					t.Fatal(err)
+				}
+			case "case-only-rename":
+				if err := os.Rename(source, filepath.Join(pkg, "Widget.js")); err != nil {
+					t.Fatal(err)
+				}
+			case "unreadable-source":
+				if err := os.Chmod(source, 0); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.ReadFile(source); !os.IsPermission(err) {
+					t.Skipf("process can read a mode-000 file: %v", err)
+				}
+			}
+
+			got := query("Healthy")
+			if !strings.Contains(got, "healthy.js") {
+				t.Fatalf("healthy source missing: %s", got)
+			}
+			if change == "unreadable-source" {
+				if !strings.Contains(got, "WARNING") || !strings.Contains(got, "pkg/widget.js") {
+					t.Errorf("query lacks a warning naming the unreadable file: %s", got)
+				}
+				parsed, failed := callTool(t, c, "parse", nil)
+				if failed || !strings.Contains(parsed, "WARNING") || !strings.Contains(parsed, "pkg/widget.js") {
+					t.Errorf("parse lacks a warning naming the unreadable file: %s", parsed)
+				}
+			}
+			got = query("Widget")
+			data, _, _ := strings.Cut(got, "WARNING")
+			if strings.Contains(data, "pkg/widget.js") {
+				t.Errorf("query still lists the excluded path: %s", got)
+			}
+			if change == "case-only-rename" && !strings.Contains(got, "pkg/Widget.js") {
+				t.Errorf("query lacks the current spelling: %s", got)
+			}
+			if change == "unreadable-source" {
+				if err := os.Chmod(source, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if got := query("Widget"); !strings.Contains(got, "pkg/widget.js") || strings.Contains(got, "WARNING") {
+					t.Errorf("query did not recover after restoring permissions: %s", got)
+				}
+			}
+		})
+	}
+}

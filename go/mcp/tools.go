@@ -132,7 +132,8 @@ func (h *Handler) handleParse(args map[string]any) (string, bool, error) {
 	}
 	m := h.phase.model
 	// A pooled model loaded by another session may have no watcher.
-	if err := m.Refresh(); err != nil {
+	warnings, err := m.Refresh()
+	if err != nil {
 		return fmt.Sprintf("refreshing %s: %v", m.Root, err), true, nil
 	}
 
@@ -165,6 +166,7 @@ func (h *Handler) handleParse(args map[string]any) (string, bool, error) {
 		fmt.Fprintf(&sb, "WARNING: not watching this tree: %v\n", err)
 	}
 
+	sb.WriteString(formatRefreshWarnings(warnings))
 	return sb.String(), false, nil
 }
 

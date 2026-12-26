@@ -7,11 +7,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/marcelocantos/sawmill/adapters"
 	"github.com/marcelocantos/sawmill/scope"
 	"github.com/marcelocantos/sawmill/store"
+	"github.com/marcelocantos/sawmill/watcher"
 )
 
 // TestCrashMidFileIsReindexed is the 🎯T109 crash window. Aborting inside
@@ -51,12 +54,7 @@ func G(n int) int {
 	}
 	crash := errors.New("crash")
 	s.TestingAbortAfterFile(func() error { return crash })
-	classifier, err := scope.New(corpus)
-	if err != nil {
-		s.Close()
-		t.Fatal(err)
-	}
-	if _, err := incrementalParse(corpus, s, classifier); !errors.Is(err, crash) {
+	if err := indexWorkingFile(s, srcPath, info.ModTime(), scope.Owned, adapters.ForExtension("go"), true); !errors.Is(err, crash) {
 		s.Close()
 		t.Fatalf("incremental parse error = %v, want simulated crash", err)
 	}
@@ -85,7 +83,7 @@ func G(n int) int {
 		t.Fatalf("files = %d after crash, want 0", n)
 	}
 
-	if _, err := incrementalParse(corpus, s, classifier); err != nil {
+	if err := indexWorkingFile(s, srcPath, info.ModTime(), scope.Owned, adapters.ForExtension("go"), true); err != nil {
 		t.Fatal(err)
 	}
 	hash, err = s.CheckFile(srcPath, info.ModTime())
@@ -129,7 +127,7 @@ func G(n int) int {
 		t.Fatalf("refs = %+v", refs)
 	}
 
-	if _, err := incrementalParse(corpus, s, classifier); err != nil {
+	if err := indexWorkingFile(s, srcPath, info.ModTime(), scope.Owned, adapters.ForExtension("go"), true); err != nil {
 		t.Fatal(err)
 	}
 	ids, err = s.SymbolIDsByName("Fn", "function", 5)
@@ -163,12 +161,11 @@ func TestCrashMidFileKeepsPreviousVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	classifier, err := scope.New(corpus)
+	startInfo, err := os.Stat(srcPath)
 	if err != nil {
-		s.Close()
 		t.Fatal(err)
 	}
-	if _, err := incrementalParse(corpus, s, classifier); err != nil {
+	if err := indexWorkingFile(s, srcPath, startInfo.ModTime(), scope.Owned, adapters.ForExtension("go"), true); err != nil {
 		s.Close()
 		t.Fatal(err)
 	}
@@ -185,7 +182,7 @@ func TestCrashMidFileKeepsPreviousVersion(t *testing.T) {
 	}
 	crash := errors.New("crash")
 	s.TestingAbortAfterFile(func() error { return crash })
-	if _, err := incrementalParse(corpus, s, classifier); !errors.Is(err, crash) {
+	if err := indexWorkingFile(s, srcPath, later, scope.Owned, adapters.ForExtension("go"), true); !errors.Is(err, crash) {
 		s.Close()
 		t.Fatalf("incremental parse error = %v, want simulated crash", err)
 	}
@@ -217,7 +214,7 @@ func TestCrashMidFileKeepsPreviousVersion(t *testing.T) {
 		t.Fatalf("stored mtime already matches the edit (hash %q); the next parse would skip it", hash)
 	}
 
-	if _, err := incrementalParse(corpus, s, classifier); err != nil {
+	if err := indexWorkingFile(s, srcPath, later, scope.Owned, adapters.ForExtension("go"), true); err != nil {
 		t.Fatal(err)
 	}
 	syms, err = s.SymbolsInFile(srcPath)
@@ -230,5 +227,95 @@ func TestCrashMidFileKeepsPreviousVersion(t *testing.T) {
 	}
 	if names["Old"] || !names["New"] || !names["Extra"] {
 		t.Fatalf("symbols after reindex = %+v", syms)
+	}
+}
+
+// A debounced event can arrive after the walk has evicted an obsolete name.
+// Submit it to the manager and inspect the store without letting a second
+// walk hide a bad reinsertion.
+func TestLateFileEventCannotRestoreExcludedPath(t *testing.T) {
+	for _, change := range []string{"symlink-parent", "case-renamed-parent", "parent-is-file"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			fixture := t.TempDir()
+			root := filepath.Join(fixture, "project")
+			pkg := filepath.Join(root, "pkg")
+			path := filepath.Join(pkg, "widget.go")
+			if err := os.MkdirAll(pkg, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("package p\nfunc Widget() {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			classifier, err := scope.New(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := store.Open(filepath.Join(fixture, "store.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			events := make(chan watcher.FileEvent)
+			m := &CodebaseModel{
+				Root: root, Store: s, Scope: classifier, events: events,
+				reindex: make(chan func()), done: make(chan struct{}), stopped: make(chan struct{}),
+			}
+			go m.runManager()
+			t.Cleanup(func() { _ = m.Close() })
+			assertPaths := func(want ...string) {
+				t.Helper()
+				tracked, err := s.TrackedFiles()
+				if err != nil || !slices.Equal(tracked, want) {
+					t.Fatalf("tracked paths = %v, error %v; want %v", tracked, err, want)
+				}
+			}
+			if warnings, err := m.Refresh(); err != nil || len(warnings) != 0 {
+				t.Fatalf("initial refresh: %v, warnings %v", err, warnings)
+			}
+			assertPaths(path)
+
+			var want []string
+			outside := filepath.Join(fixture, "outside")
+			switch change {
+			case "symlink-parent", "parent-is-file":
+				if err := os.Rename(pkg, outside); err != nil {
+					t.Fatal(err)
+				}
+				if change == "symlink-parent" {
+					if err := os.Symlink(outside, pkg); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.WriteFile(pkg, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			case "case-renamed-parent":
+				current := filepath.Join(root, "Pkg")
+				if err := os.Rename(pkg, current); err != nil {
+					t.Fatal(err)
+				}
+				want = []string{filepath.Join(current, "widget.go")}
+			}
+
+			// Seed a row unknown to the refresh baseline, as a surviving
+			// row from an older index or an independent indexing path.
+			unseen := filepath.Join(root, "offline.go")
+			if err := s.UpsertFile(unseen, "go", time.Now(), "", nil, "owned"); err != nil {
+				t.Fatal(err)
+			}
+			if warnings, err := m.Refresh(); err != nil || len(warnings) != 0 {
+				t.Fatalf("refresh after replacement: %v, warnings %v", err, warnings)
+			}
+			assertPaths(want...)
+			events <- watcher.FileEvent{Path: path, Kind: watcher.Modified}
+			if err := m.ReindexNow(nil); err != nil {
+				t.Fatal(err)
+			}
+			assertPaths(want...)
+			if change == "parent-is-file" {
+				if err := m.ReindexNow([]string{path}); err != nil {
+					t.Fatalf("reindex under a non-directory parent: %v", err)
+				}
+			}
+		})
 	}
 }

@@ -24,10 +24,10 @@ import (
 	"syscall"
 )
 
-// Budget is the fraction of the effective limit that counts as healthy.
-// Crossing it is not a failure — it is the point at which the number stops
-// being background noise and starts being the thing to look at first.
-const Budget = 0.5
+// Budget is the share available to file watching. Reaching it triggers
+// a warning and leaves the remaining descriptors for sockets, SQLite and
+// language-server pipes.
+const Budget = 0.75
 
 // Cap is the most descriptors the daemon allows itself. The Go runtime raises
 // the soft limit to the hard one, which on macOS is kern.maxfilesperproc
@@ -35,11 +35,6 @@ const Budget = 0.5
 // everything else on it from opening a file. An owner's working set of project
 // trees needs tens of thousands, so hitting this means something is wrong.
 const Cap = 65536
-
-// watchShare is the part of the limit file watching may take. The rest is for
-// sockets, SQLite and language-server pipes, which must not fail because a
-// tree was large.
-const watchShare = 0.75
 
 // Bound lowers the soft descriptor limit to Cap and returns the limit then in
 // force. A limit already at or below Cap is left alone.
@@ -64,7 +59,7 @@ func WatchHeadroom() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return int(float64(min(u.Limit, Cap))*watchShare) - u.Open, nil
+	return u.watchCeiling() - u.Open, nil
 }
 
 // fdDir is where the kernel exposes this process's open descriptors.
@@ -116,8 +111,12 @@ type Usage struct {
 	Fraction float64
 }
 
-// OverBudget reports whether usage has crossed Budget.
-func (u Usage) OverBudget() bool { return u.Fraction > Budget }
+func (u Usage) watchCeiling() int {
+	return int(float64(min(u.Limit, Cap)) * Budget)
+}
+
+// OverBudget reports whether the watching allowance has been consumed.
+func (u Usage) OverBudget() bool { return u.Limit > 0 && u.Open >= u.watchCeiling() }
 
 // String renders a reading for a log line.
 func (u Usage) String() string {

@@ -9,6 +9,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
@@ -128,13 +129,33 @@ func (h *Handler) Close() {
 // Returns (text, isError, err) where isError means a tool-level error
 // (returned to the user) vs err which is a transport/system error.
 func (h *Handler) Call(name string, args map[string]any) (string, bool, error) {
+	text, warnings, isError, err := h.callWithWarnings(name, args)
+	return text + formatRefreshWarnings(warnings), isError, err
+}
+
+func formatRefreshWarnings(warnings []string) string {
+	if len(warnings) == 0 {
+		return ""
+	}
+	return "\nWARNING: Some project paths could not be indexed:\n  " + strings.Join(warnings, "\n  ") + "\n"
+}
+
+func (h *Handler) callWithWarnings(name string, args map[string]any) (string, []string, bool, error) {
 	h.callMu.Lock()
 	defer h.callMu.Unlock()
+	var warnings []string
 	if name != "parse" {
-		if msg, failed := h.autoBind(name, args); failed {
-			return msg, true, nil
+		var err error
+		warnings, err = h.autoBind(args)
+		if err != nil {
+			return err.Error(), nil, true, nil
 		}
 	}
+	text, isError, err := h.dispatch(name, args)
+	return text, warnings, isError, err
+}
+
+func (h *Handler) dispatch(name string, args map[string]any) (string, bool, error) {
 	switch name {
 	case "parse":
 		return h.handleParse(args)
@@ -315,14 +336,16 @@ func makeToolHandler(srv *server.MCPServer, resolve HandlerResolver, name string
 				args[clientRootArg] = root
 			}
 		}
-		text, isError, err := h.Call(name, args)
+		text, warnings, isError, err := h.callWithWarnings(name, args)
 		if err != nil {
 			return mcpgo.NewToolResultErrorFromErr("internal error", err), nil
 		}
-		if isError {
-			return mcpgo.NewToolResultError(text), nil
+		result := mcpgo.NewToolResultText(text)
+		result.IsError = isError
+		if len(warnings) != 0 {
+			result.Content = append(result.Content, mcpgo.NewTextContent(formatRefreshWarnings(warnings)))
 		}
-		return mcpgo.NewToolResultText(text), nil
+		return result, nil
 	}
 }
 

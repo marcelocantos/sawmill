@@ -17,6 +17,8 @@ type RootDiffBundle struct {
 	Diffs []string `json:"diffs"`
 	// Error is non-empty if this root could not be processed.
 	Error string `json:"error,omitempty"`
+	// Warnings name project paths excluded after an indexing failure.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // handleTransformMultiRoot implements the transform_multi_root tool. It loads
@@ -105,7 +107,8 @@ func applySpecsToRoot(loader ModelLoader, root string, specs []transformSpec, fo
 		defer release()
 	}
 	// A pooled model may have no watcher.
-	if err := m.Refresh(); err != nil {
+	warnings, err := m.Refresh()
+	if err != nil {
 		return RootDiffBundle{Error: fmt.Sprintf("refreshing model: %v", err)}
 	}
 
@@ -116,7 +119,7 @@ func applySpecsToRoot(loader ModelLoader, root string, specs []transformSpec, fo
 	for stepIdx, spec := range specs {
 		changes, diffs, err := applyTransformSpecWithOverrides(m, spec, format, pending)
 		if err != nil {
-			return RootDiffBundle{Error: fmt.Sprintf("step %d: %v", stepIdx+1, err)}
+			return RootDiffBundle{Error: fmt.Sprintf("step %d: %v", stepIdx+1, err), Warnings: warnings}
 		}
 		for _, c := range changes {
 			if _, seen := pending[c.Path]; !seen {
@@ -130,5 +133,6 @@ func applySpecsToRoot(loader ModelLoader, root string, specs []transformSpec, fo
 	return RootDiffBundle{
 		FileCount: totalFiles,
 		Diffs:     allDiffs,
+		Warnings:  warnings,
 	}
 }

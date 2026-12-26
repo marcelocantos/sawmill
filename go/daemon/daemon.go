@@ -38,8 +38,9 @@ type Server struct {
 	pool     *modelpool.Pool
 	sessions *sessionRegistry
 	// Notice delivery and its last acknowledged state belong to the reaper.
-	notify  func(string, noticeState) error
-	notices map[string]noticeState
+	notify                  func(string, noticeState) error
+	notices                 map[string]noticeState
+	missingNoticeExecutable map[string]noticeState // last state logged while Jevons was missing
 }
 
 // SessionIdleTimeout is how long a session may go without a tool call before

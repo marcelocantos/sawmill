@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -41,7 +42,7 @@ func (s *Server) checkDescriptors(u fdusage.Usage, measurementErr error, unwatch
 		s.reconcileNotice(measurementNotice, noticeState{})
 		var state noticeState
 		if u.OverBudget() {
-			state = noticeState{"Sawmill is over its descriptor budget", u.String()}
+			state = noticeState{"Sawmill has reached its descriptor budget", u.String()}
 		}
 		s.reconcileNotice(descriptorNotice, state)
 	}
@@ -72,14 +73,29 @@ func (s *Server) reconcileNotice(key string, desired noticeState) {
 	if previous, ok := s.notices[key]; ok && previous == desired {
 		return
 	}
-	if desired.title != "" {
-		log.Printf("sawmill: WARNING: %s: %s", desired.title, desired.body)
+	err := s.notify(key, desired)
+	pathMissing := errors.Is(err, exec.ErrNotFound)
+	previousMissing, alreadyMissing := s.missingNoticeExecutable[key]
+	if !pathMissing || !alreadyMissing || previousMissing != desired {
+		if desired.title != "" {
+			log.Printf("sawmill: WARNING: %s: %s", desired.title, desired.body)
+		}
+		if err != nil {
+			log.Printf("sawmill: ERROR: Jevons notice %q: %v", key, err)
+		}
 	}
-	if err := s.notify(key, desired); err != nil {
+	if pathMissing {
+		if s.missingNoticeExecutable == nil {
+			s.missingNoticeExecutable = make(map[string]noticeState)
+		}
+		s.missingNoticeExecutable[key] = desired
+	} else {
+		delete(s.missingNoticeExecutable, key)
+	}
+	if err != nil {
 		// A failure may have happened after Jevons acted. Reconcile again
 		// even if the next observation matches the last acknowledged one.
 		delete(s.notices, key)
-		log.Printf("sawmill: ERROR: Jevons notice %q: %v", key, err)
 		return
 	}
 	if s.notices == nil {

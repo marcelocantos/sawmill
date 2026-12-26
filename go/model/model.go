@@ -15,7 +15,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	tree_sitter "github.com/marcelocantos/sawmill/tscompat"
@@ -83,10 +85,8 @@ type CodebaseModel struct {
 	w *watcher.Watcher
 	// events is the channel of debounced file events from w.
 	events <-chan watcher.FileEvent
-	// reindex receives post-apply re-parse requests. Each request's done
-	// channel is closed once the manager has re-parsed every path, making
-	// ReindexNow synchronous.
-	reindex chan reindexReq
+	// reindex serialises synchronous index work with watcher events.
+	reindex chan func()
 	// done signals the manager goroutine to exit.
 	done chan struct{}
 	// stopped is closed when the manager goroutine exits.
@@ -94,10 +94,9 @@ type CodebaseModel struct {
 	storeLease *os.File
 	// watchStartErr holds the reason a watcher could not be started.
 	watchStartErr error
-	// refreshMu serialises Refresh; seen is the modification time of every
-	// indexable file at the last Refresh (nil until the first).
-	refreshMu sync.Mutex
-	seen      map[string]time.Time
+	// seen is the metadata of each successfully processed file.
+	// Only the manager mutates it after Load.
+	seen map[string]fileStamp
 	// closeOnce runs shutdown once. A second Close returns closeErr.
 	closeOnce sync.Once
 	closeErr  error
@@ -158,10 +157,14 @@ func Load(root string) (*CodebaseModel, error) {
 		return nil, fmt.Errorf("building scope classifier: %w", err)
 	}
 
-	seen, err := incrementalParse(absRoot, s, classifier)
+	m := &CodebaseModel{Root: absRoot, Store: s, Scope: classifier}
+	warnings, err := m.refreshIndex(true)
 	if err != nil {
 		s.Close()
 		return nil, err
+	}
+	for _, warning := range warnings {
+		log.Printf("sawmill: initial index: %s", warning)
 	}
 	s.ScheduleImportance()
 
@@ -200,24 +203,18 @@ func Load(root string) (*CodebaseModel, error) {
 		log.Printf("sawmill: ERROR: not watching %s: %v; queries refresh from disk", absRoot, watchErr)
 	}
 
-	m := &CodebaseModel{
-		Root:          absRoot,
-		storeLease:    lease,
-		Store:         s,
-		LSP:           lspclient.NewPool(),
-		Cache:         forest.NewTreeCache(forest.DefaultCacheSize),
-		Scope:         classifier,
-		Embedder:      emb,
-		Vecs:          vecs,
-		SummaryVecs:   summaryVecs,
-		w:             w,
-		events:        events,
-		reindex:       make(chan reindexReq),
-		done:          make(chan struct{}),
-		stopped:       make(chan struct{}),
-		seen:          seen,
-		watchStartErr: watchErr,
-	}
+	m.storeLease = lease
+	m.LSP = lspclient.NewPool()
+	m.Cache = forest.NewTreeCache(forest.DefaultCacheSize)
+	m.Embedder = emb
+	m.Vecs = vecs
+	m.SummaryVecs = summaryVecs
+	m.w = w
+	m.events = events
+	m.reindex = make(chan func())
+	m.done = make(chan struct{})
+	m.stopped = make(chan struct{})
+	m.watchStartErr = watchErr
 
 	// Open the git index if this directory is inside a git repo. Index HEAD in
 	// the background so startup is not blocked.
@@ -426,22 +423,27 @@ func (m *CodebaseModel) ForestSnapshot() *forest.Forest {
 	return &forest.Forest{Files: files}
 }
 
-// reindexReq carries a post-apply or refresh request to the manager.
-type reindexReq struct {
-	paths []string
-	done  chan error
-}
-
 // ReindexNow updates the store and cache synchronously, including after
 // apply when a preview must see the just-written content before debounce.
 func (m *CodebaseModel) ReindexNow(changedPaths []string) error {
+	var indexErr error
+	err := m.runIndexWork(func() { indexErr = m.reparsePaths(changedPaths) })
+	return errors.Join(err, indexErr)
+}
+
+func (m *CodebaseModel) runIndexWork(work func()) error {
 	if m.reindex == nil {
-		return m.reparsePaths(changedPaths)
+		work()
+		return nil
 	}
-	req := reindexReq{paths: changedPaths, done: make(chan error, 1)}
+	done := make(chan struct{})
 	select {
-	case m.reindex <- req:
-		return <-req.done
+	case m.reindex <- func() {
+		defer close(done)
+		work()
+	}:
+		<-done
+		return nil
 	case <-m.stopped:
 		return errors.New("model closed before reindex")
 	}
@@ -590,8 +592,8 @@ func (m *CodebaseModel) runManager() {
 				log.Printf("sawmill: file event for %s: %v", ev.Path, err)
 			}
 			logIfSlow("file event", ev.Path, start)
-		case req := <-m.reindex:
-			req.done <- m.reparsePaths(req.paths)
+		case work := <-m.reindex:
+			work()
 		case <-m.done:
 			return
 		}
@@ -604,17 +606,36 @@ func (m *CodebaseModel) reparse(path string) error {
 	if m.Cache != nil {
 		m.Cache.Evict(path)
 	}
-	return m.parseAndIndexFile(path)
+	if err := m.parseAndIndexFile(path); err != nil {
+		return errors.Join(err, m.removeIndexedFile(path))
+	}
+	return nil
 }
 
-// walkIndexable visits the same files for initial indexing and for Refresh.
-func walkIndexable(root string, classifier *scope.Classifier, visit func(string, os.FileInfo, scope.Kind, adapters.LanguageAdapter) error) error {
+func (m *CodebaseModel) removeIndexedFile(path string) error {
+	delete(m.seen, path)
+	if m.Cache != nil {
+		m.Cache.Evict(path)
+	}
+	return m.Store.RemoveFile(path)
+}
+
+func pathGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+// walkIndexable uses directory entries as the authority on spelling and
+// excludes symlinks. A failure below the root is confined to that entry.
+func walkIndexable(root string, classifier *scope.Classifier, visit func(string, os.FileInfo, scope.Kind, adapters.LanguageAdapter), warn func(error)) error {
 	return filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if errors.Is(err, os.ErrNotExist) && path != root {
-			return nil // concurrent deletion
-		}
 		if err != nil {
-			return err
+			if path == root {
+				return err
+			}
+			if !pathGone(err) {
+				warn(err)
+			}
+			return nil
 		}
 		if d.IsDir() {
 			if path != root && classifier.ShouldSkipDir(path) {
@@ -634,59 +655,132 @@ func walkIndexable(root string, classifier *scope.Classifier, visit func(string,
 			return nil
 		}
 		info, err := d.Info()
-		if errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			if !pathGone(err) {
+				warn(err)
+			}
 			return nil
 		}
-		if err != nil {
-			return err
+		if !info.Mode().IsRegular() {
+			return nil
 		}
-		return visit(path, info, fileScope, adapter)
+		visit(path, info, fileScope, adapter)
+		return nil
 	})
 }
 
-// Refresh brings the store up to date with the disk before a query, even
-// inside the watcher's debounce window. A failed reindex leaves the old
-// baseline in place so the next query can retry.
-func (m *CodebaseModel) Refresh() error {
+type fileStamp struct {
+	mtime time.Time
+	mode  os.FileMode
+	scope scope.Kind
+}
+
+func stamp(info os.FileInfo, fileScope scope.Kind) fileStamp {
+	return fileStamp{mtime: info.ModTime(), mode: info.Mode(), scope: fileScope}
+}
+
+// Refresh brings the index up to date before a query. Per-file failures
+// are returned as warnings and retried on the next call.
+func (m *CodebaseModel) Refresh() ([]string, error) {
 	if m.reindex == nil || m.Scope == nil {
-		return nil // ephemeral model: its forest is the source of truth
+		return nil, nil // ephemeral model: its forest is the source of truth
 	}
-	m.refreshMu.Lock()
-	defer m.refreshMu.Unlock()
+	var warnings []string
+	var indexErr error
+	err := m.runIndexWork(func() { warnings, indexErr = m.refreshIndex(false) })
+	return warnings, errors.Join(err, indexErr)
+}
 
-	now := map[string]time.Time{}
-	if err := walkIndexable(m.Root, m.Scope, func(path string, info os.FileInfo, _ scope.Kind, _ adapters.LanguageAdapter) error {
-		now[path] = info.ModTime()
-		return nil
-	}); err != nil {
-		return fmt.Errorf("scanning %s: %w", m.Root, err)
+func (m *CodebaseModel) refreshIndex(checkCache bool) ([]string, error) {
+	tracked, err := m.Store.TrackedFiles()
+	if err != nil {
+		return nil, err
+	}
+	now := make(map[string]fileStamp, len(tracked))
+	var warnings []string
+	warn := func(err error) { warnings = append(warnings, err.Error()) }
+
+	err = walkIndexable(m.Root, m.Scope, func(path string, info os.FileInfo, fileScope scope.Kind, adapter adapters.LanguageAdapter) {
+		current := stamp(info, fileScope)
+		if old, ok := m.seen[path]; !ok || old != current {
+			if m.Cache != nil {
+				m.Cache.Evict(path)
+			}
+			if err := m.updateIndex(path, current, adapter, checkCache); err != nil {
+				if !pathGone(err) {
+					warn(fmt.Errorf("indexing %s: %w", path, err))
+				}
+				delete(m.seen, path)
+				return // the tracked-path sweep below drops any previous rows
+			}
+		}
+		now[path] = current
+	}, warn)
+	if err != nil {
+		return nil, fmt.Errorf("scanning %s: %w", m.Root, err)
 	}
 
-	if m.seen == nil {
-		seen, err := m.Store.TrackedMtimes()
-		if err != nil {
-			return err
-		}
-		m.seen = seen
-	}
-	var changed []string
-	for path, mt := range now {
-		if old, ok := m.seen[path]; !ok || !old.Equal(mt) {
-			changed = append(changed, path)
-		}
-	}
-	for path := range m.seen {
+	for _, path := range tracked {
 		if _, ok := now[path]; !ok {
-			changed = append(changed, path)
-		}
-	}
-	if len(changed) > 0 {
-		if err := m.ReindexNow(changed); err != nil {
-			return err
+			if err := m.removeIndexedFile(path); err != nil {
+				return nil, err
+			}
 		}
 	}
 	m.seen = now
-	return nil
+	slices.Sort(warnings)
+	return warnings, nil
+}
+
+// exactIndexPath checks each segment against the names a walk would see.
+// Lstat on the whole path alone accepts case aliases and follows directory
+// symlinks. A queued event for either can otherwise resurrect removed rows.
+func (m *CodebaseModel) exactIndexPath(path string) (bool, error) {
+	rel, err := filepath.Rel(m.Root, path)
+	if err != nil {
+		return false, err
+	}
+	if !filepath.IsLocal(rel) || rel == "." {
+		return false, nil
+	}
+
+	rootInfo, err := os.Lstat(m.Root)
+	if pathGone(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !rootInfo.IsDir() {
+		return false, nil
+	}
+	dir := m.Root
+	parts := strings.Split(rel, string(filepath.Separator))
+	for i, part := range parts {
+		entries, err := os.ReadDir(dir)
+		if pathGone(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		pos, found := slices.BinarySearchFunc(entries, part, func(entry os.DirEntry, name string) int {
+			return strings.Compare(entry.Name(), name)
+		})
+		if !found {
+			return false, nil
+		}
+
+		dir = filepath.Join(dir, part)
+		entry := entries[pos]
+		if i == len(parts)-1 {
+			return entry.Type().IsRegular(), nil
+		}
+		if !entry.IsDir() || m.Scope.ShouldSkipDir(dir) {
+			return false, nil
+		}
+	}
+	return false, nil
 }
 
 func (m *CodebaseModel) parseAndIndexFile(path string) error {
@@ -696,8 +790,8 @@ func (m *CodebaseModel) parseAndIndexFile(path string) error {
 	}
 
 	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return m.Store.RemoveFile(path)
+	if pathGone(err) {
+		return m.removeIndexedFile(path)
 	}
 	if err != nil {
 		return err
@@ -705,12 +799,33 @@ func (m *CodebaseModel) parseAndIndexFile(path string) error {
 	fileScope := scope.Owned
 	if m.Scope != nil {
 		fileScope = m.Scope.Classify(path, false)
+		exact, err := m.exactIndexPath(path)
+		if err != nil {
+			return err
+		}
+		if !exact {
+			return m.removeIndexedFile(path)
+		}
 	}
 	if fileScope == scope.Ignored || !info.Mode().IsRegular() {
-		return m.Store.RemoveFile(path)
+		return m.removeIndexedFile(path)
 	}
 
-	if err := indexWorkingFile(m.Store, path, info.ModTime(), fileScope, adapter, false); err != nil {
+	current := stamp(info, fileScope)
+	if err := m.updateIndex(path, current, adapter, false); err != nil {
+		if pathGone(err) {
+			return m.removeIndexedFile(path)
+		}
+		return err
+	}
+	if m.seen != nil {
+		m.seen[path] = current
+	}
+	return nil
+}
+
+func (m *CodebaseModel) updateIndex(path string, current fileStamp, adapter adapters.LanguageAdapter, checkCache bool) error {
+	if err := indexWorkingFile(m.Store, path, current.mtime, current.scope, adapter, checkCache); err != nil {
 		return err
 	}
 	if m.Embedder != nil {
@@ -726,41 +841,10 @@ func (m *CodebaseModel) parseAndIndexFile(path string) error {
 	return nil
 }
 
-// incrementalParse returns the exact baseline it indexed. Purge rows absent
-// from that walk, including files deleted while the daemon was stopped.
-func incrementalParse(root string, s *store.Store, classifier *scope.Classifier) (map[string]time.Time, error) {
-	tracked, err := s.TrackedMtimes()
-	if err != nil {
-		return nil, err
-	}
-	seen := make(map[string]time.Time, len(tracked))
-	err = walkIndexable(root, classifier, func(path string, info os.FileInfo, fileScope scope.Kind, adapter adapters.LanguageAdapter) error {
-		if err := indexWorkingFile(s, path, info.ModTime(), fileScope, adapter, true); err != nil {
-			return err
-		}
-		seen[path] = info.ModTime()
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	for path := range tracked {
-		if _, ok := seen[path]; !ok {
-			if err := s.RemoveFile(path); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return seen, nil
-}
-
 func indexWorkingFile(s *store.Store, path string, mtime time.Time, fileScope scope.Kind, adapter adapters.LanguageAdapter, checkCache bool) error {
 	source, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return s.RemoveFile(path)
-	}
 	if err != nil {
-		return fmt.Errorf("reading %s: %w", path, err)
+		return err
 	}
 	contentHash := hashBytes(source)
 	if checkCache {

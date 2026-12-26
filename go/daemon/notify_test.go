@@ -4,7 +4,11 @@
 package daemon
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"log"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -86,4 +90,47 @@ func TestCoverageNoticeFitsJevonsBodyLimit(t *testing.T) {
 		return nil
 	}}
 	s.checkDescriptors(fdusage.Usage{}, nil, []string{"/tree: " + strings.Repeat("è", noticeBodyLimit)})
+}
+
+func TestMissingNoticeExecutableLogsChangesOnly(t *testing.T) {
+	var output bytes.Buffer
+	loggerOutput := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(loggerOutput) })
+	calls := 0
+	s := &Server{notify: func(string, noticeState) error {
+		calls++
+		return fmt.Errorf("no Jevons notification executable on PATH: %w", exec.ErrNotFound)
+	}}
+	key := "test-missing-notice-executable"
+	raised := noticeState{title: "Coverage lost"}
+	s.reconcileNotice(key, raised)
+	s.reconcileNotice(key, raised)
+	s.reconcileNotice(key, noticeState{})
+	s.reconcileNotice(key, noticeState{})
+	log.SetOutput(loggerOutput)
+	if count := strings.Count(output.String(), key); count != 2 || calls != 4 {
+		t.Errorf("logged %d times for %d attempts, want 2 and 4", count, calls)
+	}
+}
+
+func TestDescriptorNoticeStartsAtWatchingCeiling(t *testing.T) {
+	u := fdusage.Usage{Limit: fdusage.Cap}
+	u.Open = int(float64(u.Limit)*fdusage.Budget) - 1
+	wasRaised := false
+	s := &Server{notify: func(key string, state noticeState) error {
+		if key == descriptorNotice {
+			wasRaised = state.title != ""
+		}
+		return nil
+	}}
+	s.checkDescriptors(u, nil, nil)
+	if wasRaised {
+		t.Fatal("descriptor notice raised with room left for watching")
+	}
+	u.Open++
+	s.checkDescriptors(u, nil, nil)
+	if !wasRaised {
+		t.Fatal("descriptor notice missing at the watching ceiling")
+	}
 }

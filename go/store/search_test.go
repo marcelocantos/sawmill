@@ -4,6 +4,7 @@
 package store
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -139,16 +140,67 @@ func TestSearchCodeUpdateRemovesStaleFTS(t *testing.T) {
 func TestSearchCodeFileRemoveEvictsFTS(t *testing.T) {
 	s := openTestStore(t)
 	mtime := time.Now()
-	s.UpsertFile("lib.go", "go", mtime, "h1", nil, "owned")
-	s.UpdateSymbols("lib.go", []SymbolRecord{
-		{Name: "Doomed", Kind: "function", FilePath: "lib.go", Signature: "func Doomed() {}"},
-	})
+	file := "lib.go"
+	if err := s.IndexFile(file, "go", mtime, "h1", nil, "owned",
+		[]SymbolRecord{{Name: "Doomed", Kind: "function", Signature: "func Doomed() {}"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveFile(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.IndexFile(file, "go", mtime, "h2", nil, "owned",
+		[]SymbolRecord{{Name: "Restored", Kind: "function", Signature: "func Restored() {}"}}, nil); err != nil {
+		t.Fatalf("re-indexing after removal: %v", err)
+	}
 
-	if err := s.RemoveFile("lib.go"); err != nil {
+	if hits, err := s.SearchCode("Doomed", "", "", 5); err != nil || len(hits) != 0 {
+		t.Errorf("deleted symbol search: hits %v, error %v", hits, err)
+	}
+	if hits, err := s.SearchCode("Restored", "", "", 5); err != nil || len(hits) != 1 {
+		t.Errorf("restored symbol search: hits %v, error %v", hits, err)
+	}
+}
+
+func TestOpenCleansLegacyOrphanedFTS(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	})
+	if err := s.IndexFile("valid.go", "go", time.Now(), "valid", nil, "owned",
+		[]SymbolRecord{{Name: "Valid", Kind: "function", Signature: "func Valid() {}"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the on-disk state left by a store predating the trigger.
+	if _, err := s.db.Exec(`
+		DROP TRIGGER remove_file_fts;
+		INSERT INTO symbols_fts (rowid, name) VALUES (2, 'Orphan');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	err = s.Close()
+	s = nil
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	if hits, _ := s.SearchCode("Doomed", "", "", 5); len(hits) != 0 {
-		t.Errorf("expected Doomed to be evicted from FTS after file remove, got %v", hits)
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if err := reopened.IndexFile("reused.go", "go", time.Now(), "new", nil, "owned",
+		[]SymbolRecord{{Name: "Reused", Kind: "function", Signature: "func Reused() {}"}}, nil); err != nil {
+		t.Fatalf("reusing the orphaned rowid: %v", err)
+	}
+	for _, name := range []string{"Valid", "Reused"} {
+		if hits, err := reopened.SearchCode(name, "", "", 5); err != nil || len(hits) != 1 {
+			t.Errorf("search for %s: hits %v, error %v", name, hits, err)
+		}
 	}
 }

@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/fsnotify/fsnotify"
 	"golang.org/x/sys/unix"
 
+	"github.com/marcelocantos/sawmill/adapters"
 	"github.com/marcelocantos/sawmill/fdusage"
 )
 
@@ -184,8 +186,11 @@ func (k *kqueueWatch) scan(n *vnode, events *[]fsnotify.Event) error {
 			continue
 		}
 		child, err := k.add(n, name, path, dir)
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ELOOP) {
-			continue // entry disappeared or became a symlink between read and open
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+			continue // the listed entry disappeared or was replaced
+		}
+		if errors.Is(err, os.ErrPermission) && !dir && adapters.ForExtension(strings.TrimPrefix(filepath.Ext(name), ".")) == nil {
+			continue // this file cannot contribute source to the index
 		}
 		if err != nil {
 			return err

@@ -187,8 +187,9 @@ func measureWritePathRun(t *testing.T, run int) (measuredRun, int64, error) {
 		if err != nil {
 			return err
 		}
-		if _, err := incrementalParse(corpus, s, classifier); err != nil {
-			return err
+		m := &CodebaseModel{Root: corpus, Store: s, Scope: classifier}
+		if warnings, err := m.refreshIndex(true); err != nil || len(warnings) != 0 {
+			return fmt.Errorf("initial index: %v, warnings %v", err, warnings)
 		}
 		return s.RecomputeImportance()
 	})

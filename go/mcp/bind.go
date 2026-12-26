@@ -81,9 +81,8 @@ func (h *Handler) unbound() bool {
 
 // autoBind binds the session to the project the call names, if it names one
 // that differs from the bound model, and refreshes the bound model from
-// disk. It returns failed=true with a message when binding was asked for and
-// could not be done.
-func (h *Handler) autoBind(tool string, args map[string]any) (string, bool) {
+// disk. Per-file refresh warnings accompany the tool's result.
+func (h *Handler) autoBind(args map[string]any) ([]string, error) {
 	explicit := optString(args, "root") != ""
 	target := bindTarget(args)
 
@@ -93,7 +92,7 @@ func (h *Handler) autoBind(tool string, args map[string]any) (string, bool) {
 	if target != "" {
 		abs, err := filepath.Abs(target)
 		if err != nil {
-			return fmt.Sprintf("resolving root %q: %v", target, err), true
+			return nil, fmt.Errorf("resolving root %q: %w", target, err)
 		}
 		if explicit {
 			abs = projectRootFor(abs)
@@ -102,16 +101,18 @@ func (h *Handler) autoBind(tool string, args map[string]any) (string, bool) {
 		// on a bound session is a filter, not a request to switch projects.
 		if h.phase == nil || (explicit && h.phase.model.Root != abs) {
 			if err := h.bindLocked(abs); err != nil {
-				return fmt.Sprintf("binding %s: %v", abs, err), true
+				return nil, fmt.Errorf("binding %s: %w", abs, err)
 			}
 		}
 	}
 	if h.phase != nil {
-		if err := h.phase.model.Refresh(); err != nil {
-			return fmt.Sprintf("refreshing %s: %v", h.phase.model.Root, err), true
+		warnings, err := h.phase.model.Refresh()
+		if err != nil {
+			return nil, fmt.Errorf("refreshing %s: %w", h.phase.model.Root, err)
 		}
+		return warnings, nil
 	}
-	return "", false
+	return nil, nil
 }
 
 // bindLocked loads root and makes it the session's model. h.mu is held.

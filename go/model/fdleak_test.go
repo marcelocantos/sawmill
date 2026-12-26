@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -111,8 +112,8 @@ func TestLoadOverDescriptorBudgetDegradesVisibly(t *testing.T) {
 	if err := os.WriteFile(added, []byte("package main\n\nfunc lateArrival() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Refresh(); err != nil {
-		t.Fatal(err)
+	if warnings, err := m.Refresh(); err != nil || len(warnings) != 0 {
+		t.Fatalf("Refresh: %v, warnings %v", err, warnings)
 	}
 	found, err := m.FindSymbols("lateArrival", "")
 	if err != nil {
@@ -176,8 +177,9 @@ func TestRefreshRetriesFailedIndexWrite(t *testing.T) {
 	if err := os.WriteFile(path, []byte("export function RetryIndex() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Refresh(); err == nil {
-		t.Error("Refresh succeeded despite the blocked write")
+	if warnings, err := m.Refresh(); err != nil || len(warnings) != 1 ||
+		!strings.Contains(warnings[0], path) || !strings.Contains(warnings[0], "blocked") {
+		t.Errorf("Refresh: error %v, warnings %v; want one warning about %s", err, warnings, path)
 	}
 	if n := m.FileCount(); n != 0 {
 		t.Fatalf("file count during failed write = %d, want 0", n)
@@ -185,8 +187,8 @@ func TestRefreshRetriesFailedIndexWrite(t *testing.T) {
 	if _, err := db.Exec("DROP TRIGGER block_index"); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Refresh(); err != nil {
-		t.Fatal(err)
+	if warnings, err := m.Refresh(); err != nil || len(warnings) != 0 {
+		t.Fatalf("Refresh: %v, warnings %v", err, warnings)
 	}
 	if n := m.FileCount(); n != 1 {
 		t.Fatalf("file count after SQLite recovered = %d, want 1", n)

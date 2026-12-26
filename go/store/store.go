@@ -364,11 +364,43 @@ func (s *Store) init() error {
 	if err != nil {
 		return fmt.Errorf("initialising store schema: %w", err)
 	}
+	if err := s.ensureFileFTSCleanup(); err != nil {
+		return fmt.Errorf("migrating file deletion to clean up FTS: %w", err)
+	}
 	s.ranks.ctx, s.ranks.stop = context.WithCancel(context.Background())
 	s.ranks.changed = make(chan struct{}, 1)
 	s.ranks.done = make(chan struct{})
 	go s.rankLoop()
 	return nil
+}
+
+// FTS5 cannot participate in foreign-key cascades. Install the trigger
+// and remove orphaned rows left by older versions in the same transaction.
+func (s *Store) ensureFileFTSCleanup() error {
+	var installed bool
+	err := s.db.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'remove_file_fts'
+	)`).Scan(&installed)
+	if err != nil || installed {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.Exec(`
+		CREATE TRIGGER IF NOT EXISTS remove_file_fts BEFORE DELETE ON files
+		BEGIN
+			DELETE FROM symbols_fts
+			WHERE rowid IN (SELECT id FROM symbols WHERE file_path = OLD.path);
+		END;
+		DELETE FROM symbols_fts
+		WHERE rowid NOT IN (SELECT id FROM symbols);
+	`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // splitMtime splits a time.Time into (unix_secs, nanos) for storage.
