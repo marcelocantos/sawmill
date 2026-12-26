@@ -345,12 +345,12 @@ items:
 
   - id: governance.notices
     dim: governance
-    desc: THIRD_PARTY_NOTICES.md attributes statically linked Go modules
+    desc: NOTICE attributes statically linked Go modules
     state: present
     cadence: once-must-hold
     enforce: warning
     tier: 2
-    evidence: {file: {path: THIRD_PARTY_NOTICES.md, matches: 'Linked Go modules'}}
+    evidence: {file: {path: NOTICE, matches: 'Linked Go modules'}}
 
   - id: governance.security-md
     dim: governance

@@ -1680,7 +1680,7 @@ Skimmed, one line each, not ticked (24):
 - `LICENSE` — Apache 2.0 text.
 - `README.md` — product overview; no gate.
 - `STABILITY.md` — 1.0 contract prose, snapshot at v0.18.0.
-- `THIRD_PARTY_NOTICES.md` — licence inventory prose.
+- `NOTICE` — licence inventory prose.
 - `agents-guide.md` — agent reference, same role as the embedded copy.
 - `bullseye.yaml` — target ledger; not edited, not a test.
 - `docs/TODO.md` — closed checklist of old Rust-split notes.
@@ -1715,7 +1715,7 @@ Not reached: none.
 - [x] `Makefile`
 - [ ] `README.md`
 - [ ] `STABILITY.md`
-- [ ] `THIRD_PARTY_NOTICES.md`
+- [ ] `NOTICE`
 - [ ] `agents-guide.md`
 - [ ] `bullseye.yaml`
 - [ ] `docs/TODO.md`

@@ -366,7 +366,7 @@ Deliberate duplication: per-language adapters (necessary); `rewrite/scope_go.go`
 - **Apply/undo contract:** preview in `pending`, write only on `confirm`, backups under `~/.sawmill`, not in the project tree.
 - **e2e on the shipped transport:** `go/e2e/e2e_test.go` HTTP MCP parse → query → rename → apply → undo, and transform → apply.
 - **SQL:** search/query paths bind user input (`store.go:809-818` `MATCH ?` / `GLOB ?`). `PRAGMA table_info(%s)` (`store.go:358`) interpolates internal table names only.
-- **License and notices:** Apache-2.0 `LICENSE`, `THIRD_PARTY_NOTICES.md`.
+- **License and notices:** Apache-2.0 `LICENSE`, `NOTICE`.
 - **pre-push hook** mirrors CI's `make test`.
 
 ## Hygiene posture
