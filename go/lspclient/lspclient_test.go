@@ -45,10 +45,15 @@ func TestPoolNilCommand(t *testing.T) {
 // TestPoolNonExistentBinary verifies that Pool.Get returns nil when the LSP
 // binary does not exist on PATH.
 func TestPoolNonExistentBinary(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("GOBIN", "")
+	t.Setenv("GOPATH", home)
 	pool := NewPool()
 	defer pool.Close()
 
-	c := pool.Get(&fakeLSPAdapter{cmd: []string{"nonexistent-lsp-binary-xyz"}}, "/tmp")
+	c := pool.Get(&fakeLSPAdapter{cmd: []string{"nonexistent-lsp-binary-xyz"}}, home)
 	if c != nil {
 		c.Close()
 		t.Fatal("expected nil client for non-existent binary")

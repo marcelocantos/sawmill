@@ -7,11 +7,13 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 
 	"github.com/marcelocantos/sawmill/daemon"
+	"github.com/marcelocantos/sawmill/paths"
 )
 
 func freePort(t *testing.T) string {
@@ -103,7 +106,39 @@ func callTool(t *testing.T, c *mcpclient.Client, name string, args map[string]an
 // TestE2EParseQueryRenameApplyUndo exercises the full production path:
 // HTTP server → MCP transport → tool handlers → file changes on disk.
 func TestE2EParseQueryRenameApplyUndo(t *testing.T) {
+	testParseQueryRenameApplyUndo(t, t.TempDir())
+}
+
+func TestE2EApplyUndoAcrossVolumes(t *testing.T) {
+	other := os.Getenv("SAWMILL_TEST_OTHER_TMPDIR")
+	if other == "" {
+		t.Skip("set SAWMILL_TEST_OTHER_TMPDIR to a temporary parent on another filesystem")
+	}
+	if err := os.MkdirAll(paths.Base(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := os.CreateTemp(paths.Base(), "device-probe-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", other)
 	projectDir := t.TempDir()
+	err = os.Rename(probe.Name(), filepath.Join(projectDir, "device-probe"))
+	if err == nil {
+		t.Skip("project and backup directories are on the same filesystem")
+	}
+	if !errors.Is(err, syscall.EXDEV) {
+		t.Fatalf("checking filesystem boundary: %v", err)
+	}
+	t.Log("confirmed the project and backups are on different filesystems")
+	testParseQueryRenameApplyUndo(t, projectDir)
+}
+
+func testParseQueryRenameApplyUndo(t *testing.T, projectDir string) {
+	t.Helper()
 	pyFile := filepath.Join(projectDir, "lib.py")
 	original := "def foo():\n    pass\n\ndef bar():\n    foo()\n"
 	if err := os.WriteFile(pyFile, []byte(original), 0o644); err != nil {

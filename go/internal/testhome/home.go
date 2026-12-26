@@ -1,7 +1,7 @@
 // Copyright 2026 Marcelo Cantos
 // SPDX-License-Identifier: Apache-2.0
 
-// Package testhome isolates every test binary that loads persistent models.
+// Package testhome isolates Sawmill's persistent state in test binaries.
 package testhome
 
 import (
@@ -35,11 +35,6 @@ func pinGoEnv() {
 }
 
 func Run(m *testing.M) {
-	// The child daemon must use the same disposable home as its client.
-	if os.Getenv("SAWMILL_TEST_CHILD_ADDR") != "" {
-		m.Run()
-		return
-	}
 	pinGoEnv()
 	home, err := os.MkdirTemp("", "sawmill-test-home-*")
 	if err != nil {
@@ -50,8 +45,15 @@ func Run(m *testing.M) {
 			panic(err)
 		}
 	}()
-	for _, key := range []string{"HOME", "USERPROFILE"} {
-		if err := os.Setenv(key, home); err != nil {
+	for key, value := range map[string]string{
+		"HOME":            home,
+		"USERPROFILE":     home,
+		"XDG_CACHE_HOME":  filepath.Join(home, "cache"),
+		"XDG_CONFIG_HOME": filepath.Join(home, "config"),
+		"XDG_DATA_HOME":   filepath.Join(home, "share"),
+		"JEVONS_HOME":     filepath.Join(home, "jevons"),
+	} {
+		if err := os.Setenv(key, value); err != nil {
 			panic(err)
 		}
 	}

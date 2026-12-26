@@ -10,12 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-
-	"github.com/marcelocantos/sawmill/paths"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
+	"github.com/marcelocantos/sawmill/paths"
 	tree_sitter "github.com/marcelocantos/sawmill/tscompat"
 
 	"github.com/marcelocantos/sawmill/adapters"
@@ -284,7 +284,7 @@ func ApplyWithBackup(root string, changes []FileChange) (*ApplyManifest, error) 
 				return nil, fmt.Errorf("creating directory %s: %w", parent, err)
 			}
 		}
-		if err := os.Rename(tempPaths[i], change.Path); err != nil {
+		if err := installStagedFile(tempPaths[i], change); err != nil {
 			rollbackRenames(manifest, renamed)
 			return nil, fmt.Errorf("renaming temp to %s: %w", change.Path, err)
 		}
@@ -297,6 +297,44 @@ func ApplyWithBackup(root string, changes []FileChange) (*ApplyManifest, error) 
 	}
 
 	return manifest, nil
+}
+
+// Keep the usual rename when the backup and project share a filesystem.
+// Across volumes, sync a sibling staging file before replacing the target.
+func installStagedFile(staged string, change FileChange) (err error) {
+	if err := os.Rename(staged, change.Path); !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	info, err := os.Stat(staged)
+	if err != nil {
+		return err
+	}
+	local, err := os.CreateTemp(filepath.Dir(change.Path), ".sawmill-apply-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			if removeErr := os.Remove(local.Name()); removeErr != nil && !os.IsNotExist(removeErr) {
+				err = errors.Join(err, removeErr)
+			}
+		}
+	}()
+
+	_, err = local.Write(change.NewSource)
+	if err == nil {
+		err = local.Chmod(info.Mode().Perm())
+	}
+	if err == nil {
+		err = local.Sync()
+	}
+	if err = errors.Join(err, local.Close()); err != nil {
+		return err
+	}
+	if err := os.Remove(staged); err != nil {
+		return err
+	}
+	return os.Rename(local.Name(), change.Path)
 }
 
 // rollbackRenames reverses the already-completed renames of a failed apply,

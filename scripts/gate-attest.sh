@@ -34,6 +34,7 @@ git clone --quiet --no-hardlinks --no-checkout -- "$root" "$scratch/source"
 git -C "$scratch/source" checkout --quiet --detach "$commit"
 printf 'make gate: testing %s (tree %s)\n' "$commit" "$tree"
 env -u MAKEFLAGS -u MAKEFILES -u MFLAGS -u MAKEOVERRIDES -u MAKELEVEL \
+    SAWMILL_TEST_OTHER_TMPDIR="${SAWMILL_TEST_OTHER_TMPDIR:-${TMPDIR:-/tmp}}" \
     TMPDIR="$scratch" GOFLAGS=-mod=readonly make -C "$scratch/source" test
 (cd "$scratch/source" && check_checkout)
 check_checkout
